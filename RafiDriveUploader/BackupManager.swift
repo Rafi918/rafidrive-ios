@@ -23,6 +23,7 @@ final class BackupManager: NSObject, ObservableObject, PHPhotoLibraryChangeObser
     @Published private(set) var isScanning = false
 
     private var isObserving = false
+    private var scanAgain = false
     private static let batchLimit = 200
 
     private override init() { super.init() }
@@ -83,14 +84,26 @@ final class BackupManager: NSObject, ObservableObject, PHPhotoLibraryChangeObser
     // MARK: - Scanning
 
     func scan() async {
-        guard isEnabled, !isScanning else { return }
+        guard isEnabled else { return }
+        if isScanning {
+            // A change arrived mid-scan: remember it instead of
+            // dropping it until the next change / BG refresh.
+            scanAgain = true
+            return
+        }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else {
             statusText = "لا إذن للصور"
             return
         }
         isScanning = true
-        defer { isScanning = false }
+        defer {
+            isScanning = false
+            if scanAgain {
+                scanAgain = false
+                Task { await scan() }
+            }
+        }
 
         let watermark = AutoBackupStore.watermark ?? Date()
         let options = PHFetchOptions()
@@ -153,24 +166,40 @@ final class BackupManager: NSObject, ObservableObject, PHPhotoLibraryChangeObser
         if let paired = resources.first(where: { $0.type == .pairedVideo }) {
             chosen.append(paired)
         }
-        guard !chosen.isEmpty else { return [] }
+        // No usable resource: fail loudly so the watermark does not
+        // advance past an asset that was never enqueued.
+        guard !chosen.isEmpty else { throw ExportError.noResource }
 
         var items: [UploadItem] = []
-        for resource in chosen {
-            let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent(UUID().uuidString, isDirectory: true)
-                .appendingPathComponent(resource.originalFilename)
-            try FileManager.default.createDirectory(
-                at: tempURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try await write(resource: resource, to: tempURL)
-            let item = try QueueStore.importFile(
-                from: tempURL, folder: KeychainStore.folder,
-                suggestedName: resource.originalFilename)
-            try? FileManager.default.removeItem(at: tempURL)
-            items.append(item)
+        do {
+            for resource in chosen {
+                let tempDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+                let tempURL = tempDir
+                    .appendingPathComponent(resource.originalFilename)
+                defer { try? FileManager.default.removeItem(at: tempDir) }
+                try FileManager.default.createDirectory(
+                    at: tempDir, withIntermediateDirectories: true)
+                try await write(resource: resource, to: tempURL)
+                let item = try QueueStore.importFile(
+                    from: tempURL, folder: KeychainStore.folder,
+                    suggestedName: resource.originalFilename)
+                items.append(item)
+            }
+        } catch {
+            // Roll back partial imports: an orphan inbox file with no
+            // queue item would leak and never upload.
+            for item in items {
+                if let url = item.localURL {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+            throw error
         }
         return items
     }
+
+    enum ExportError: Error { case noResource }
 
     private func write(resource: PHAssetResource, to url: URL) async throws {
         let options = PHAssetResourceRequestOptions()

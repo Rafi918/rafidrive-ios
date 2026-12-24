@@ -71,12 +71,14 @@ struct UploadItem: Identifiable, Codable, Equatable {
     }
 
     func chunkLength(at offset: Int64) -> Int64 {
-        min(chunkSize, size - offset)
+        // Clamp: a stale offset (chunkSize changed, edited file) must
+        // not produce a negative length.
+        max(0, min(chunkSize, size - offset))
     }
 
-    /// Bytes covered by acknowledged chunks.
+    /// Bytes covered by acknowledged chunks (duplicates counted once).
     var completedBytes: Int64 {
-        completedOffsets.reduce(0) { $0 + chunkLength(at: $1) }
+        Set(completedOffsets).reduce(0) { $0 + chunkLength(at: $1) }
     }
 }
 
@@ -104,10 +106,21 @@ struct TaskMeta: Codable {
 }
 
 enum ByteFormat {
-    static func string(_ bytes: Int64) -> String {
+    /// One shared formatter: allocating a ByteCountFormatter per call
+    /// (several per queue row, several times a second while uploading)
+    /// is needlessly expensive. The lock makes the shared instance safe
+    /// from any thread; contention is negligible.
+    private static let formatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
         formatter.allowsNonnumericFormatting = false
+        return formatter
+    }()
+    private static let lock = NSLock()
+
+    static func string(_ bytes: Int64) -> String {
+        lock.lock()
+        defer { lock.unlock() }
         return formatter.string(fromByteCount: bytes)
     }
 }

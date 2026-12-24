@@ -34,6 +34,7 @@ final class ShareModel: ObservableObject {
     @Published var folder: String = KeychainStore.folder
     @Published var importError: String?
     var extensionContext: NSExtensionContext?
+    private var cancelled = false
 
     var totalSize: Int64 { items.reduce(0) { $0 + $1.size } }
     var isConfigured: Bool { KeychainStore.isConfigured }
@@ -43,6 +44,7 @@ final class ShareModel: ObservableObject {
         guard let inputItems = context?.inputItems as? [NSExtensionItem] else { return }
         let providers = inputItems.flatMap { $0.attachments ?? [] }
         for provider in providers {
+            if cancelled { return }
             let result = await importProvider(provider)
             if let item = result.item {
                 items.append(item)
@@ -105,13 +107,21 @@ final class ShareModel: ObservableObject {
         // the persisted queue still resumes when the app next opens.
         Task {
             let ids = Set(toUpload.map(\.id))
-            for _ in 0..<150 {
-                let states = engine.items.filter { ids.contains($0.id) }.map(\.state)
-                if states.contains(.done) || states.contains(.failed) { break }
-                if states.contains(.uploading) {
-                    // Uploading for a moment with tasks created is enough;
-                    // background session owns the transfer from here.
-                    try? await Task.sleep(for: .milliseconds(700))
+            // Wait until EVERY item left .queued (hashing/init can
+            // take a while for large videos), then give the engine a
+            // moment to create the background tasks. Finishing on the
+            // first .uploading could kill this process before the
+            // remaining items ever got a background task; the queue
+            // would then stall until the app is opened.
+            for _ in 0..<300 {
+                let states = engine.items.filter { ids.contains($0.id) }
+                    .map(\.state)
+                let settled = states.allSatisfy {
+                    $0 == .uploading || $0 == .done || $0 == .failed
+                        || $0 == .duplicate || $0 == .paused
+                }
+                if settled && !states.isEmpty {
+                    try? await Task.sleep(for: .seconds(2))
                     break
                 }
                 try? await Task.sleep(for: .milliseconds(100))
@@ -121,6 +131,7 @@ final class ShareModel: ObservableObject {
     }
 
     func cancel() {
+        cancelled = true
         for item in items {
             if let url = item.localURL { try? FileManager.default.removeItem(at: url) }
         }

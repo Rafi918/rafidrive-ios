@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -31,8 +32,17 @@ struct GalleryView: View {
 
     static let secretFolder = "سري"
 
-    private var visible: [APIClient.RemoteFile] {
-        files.filter { file in
+    // Filtered lists are cached in @State and recomputed only when an
+    // input changes. As computed properties they re-filtered the whole
+    // vault (plus Calendar math per file for memories) on EVERY body
+    // evaluation — every checkmark toggle, every scroll-driven redraw.
+    @State private var visible: [APIClient.RemoteFile] = []
+    @State private var memories: [APIClient.RemoteFile] = []
+    @State private var visibleIndexByID: [Int: Int] = [:]
+    @State private var prefetchedUpTo = 0
+
+    private func recomputeVisible() {
+        visible = files.filter { file in
             if file.folder == Self.secretFolder && !secretUnlocked { return false }
             if let album, file.folder != album { return false }
             if !searchText.isEmpty {
@@ -44,16 +54,19 @@ struct GalleryView: View {
             }
             return true
         }
+        visibleIndexByID = Dictionary(
+            uniqueKeysWithValues: visible.enumerated().map { ($0.element.id, $0.offset) })
+        prefetchedUpTo = 0
     }
 
     /// «مثل هذا اليوم»: same month/day in earlier years.
-    private var memories: [APIClient.RemoteFile] {
+    private func recomputeMemories() {
         let cal = Calendar.current
         let now = Date()
         let month = cal.component(.month, from: now)
         let day = cal.component(.day, from: now)
         let year = cal.component(.year, from: now)
-        return files.filter { file in
+        memories = files.filter { file in
             guard file.isPhoto || file.isVideo else { return false }
             if file.folder == Self.secretFolder && !secretUnlocked { return false }
             let date = Date(timeIntervalSince1970: file.createdAt)
@@ -61,6 +74,29 @@ struct GalleryView: View {
                 && cal.component(.day, from: date) == day
                 && cal.component(.year, from: date) < year
         }
+    }
+
+    /// Warm thumbs ~48 cells ahead of the scroll position so cells
+    /// arrive already decoded instead of fetching on appearance.
+    private func prefetchAhead(from file: APIClient.RemoteFile) {
+        guard let index = visibleIndexByID[file.id],
+              index + 36 > prefetchedUpTo,
+              let token = KeychainStore.appToken, !base.isEmpty else { return }
+        let end = min(index + 48, visible.count)
+        guard end > index else { return }
+        prefetchedUpTo = end
+        APIClient.prefetchThumbs(base: base, token: token,
+                                 files: Array(visible[index..<end]))
+    }
+
+    /// Neighbours in grid order, for original prefetch in detail.
+    private func neighbours(of file: APIClient.RemoteFile)
+        -> [APIClient.RemoteFile] {
+        guard let index = visibleIndexByID[file.id] else { return [] }
+        var result: [APIClient.RemoteFile] = []
+        if index > 0 { result.append(visible[index - 1]) }
+        if index + 1 < visible.count { result.append(visible[index + 1]) }
+        return result
     }
 
     private let columns = [GridItem(.adaptive(minimum: 104), spacing: 3)]
@@ -99,6 +135,7 @@ struct GalleryView: View {
                                             selecting = true
                                             checked.insert(file.id)
                                         }
+                                        .onAppear { prefetchAhead(from: file) }
                                 }
                             }
                             .padding(.horizontal, 3)
@@ -170,7 +207,8 @@ struct GalleryView: View {
                 }
             }
             .sheet(item: $selected) { file in
-                GalleryDetailView(file: file, base: base) {
+                GalleryDetailView(file: file, base: base,
+                                  neighbours: neighbours(of: file)) {
                     Task { await load() }
                 }
             }
@@ -195,6 +233,16 @@ struct GalleryView: View {
             }
             .task { await load() }
             .onChange(of: filter) { _, _ in Task { await load() } }
+            .onChange(of: files) { _, _ in
+                recomputeVisible()
+                recomputeMemories()
+            }
+            .onChange(of: album) { _, _ in recomputeVisible() }
+            .onChange(of: searchText) { _, _ in recomputeVisible() }
+            .onChange(of: secretUnlocked) { _, _ in
+                recomputeVisible()
+                recomputeMemories()
+            }
         }
     }
 
@@ -328,10 +376,17 @@ struct GalleryView: View {
             files = result.files
             folders = result.folders
             errorText = nil
+            // Warm the first screens of thumbs before the user scrolls;
+            // onAppear prefetch takes over from there.
+            APIClient.prefetchThumbs(base: resolved.base, token: token,
+                                     files: Array(result.files.prefix(60)))
             // On-device content tags for search, in the background.
             ContentTags.shared.classify(files: result.files.filter { $0.isPhoto },
                                         base: resolved.base, token: token)
         } catch {
+            // A cached route may have gone stale (left home Wi-Fi):
+            // force re-resolution on the next load/pull-to-refresh.
+            APIClient.invalidateResolvedBase()
             errorText = APIClient.friendly(error)
         }
     }
@@ -417,6 +472,18 @@ struct GalleryCell: View {
     let selecting: Bool
     @State private var image: UIImage?
 
+    init(file: APIClient.RemoteFile, base: String,
+         checked: Bool, selecting: Bool) {
+        self.file = file
+        self.base = base
+        self.checked = checked
+        self.selecting = selecting
+        // Synchronous memory-cache hit: scrolling back shows the thumb
+        // immediately, no placeholder flash, no refetch.
+        _image = State(initialValue: ThumbCache.shared.cachedImage(
+            key: file.cacheKey, maxPixel: 384))
+    }
+
     var body: some View {
         ZStack(alignment: .bottomLeading) {
             Rectangle()
@@ -464,10 +531,8 @@ struct GalleryCell: View {
 
     private func loadThumb() async {
         guard file.thumb, image == nil, !base.isEmpty,
-              let token = KeychainStore.appToken,
-              let data = await APIClient.thumbData(base: base, token: token, id: file.id)
-        else { return }
-        image = UIImage(data: data)
+              let token = KeychainStore.appToken else { return }
+        image = await APIClient.thumbImage(base: base, token: token, file: file)
     }
 
     static func durationText(_ seconds: Double) -> String {
@@ -481,9 +546,27 @@ struct GalleryCell: View {
 struct GalleryDetailView: View {
     let file: APIClient.RemoteFile
     let base: String
+    /// Grid neighbours whose originals get prefetched (low priority,
+    /// after this photo is sharp) so the next open is instant.
+    var neighbours: [APIClient.RemoteFile] = []
     var onChanged: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
+    @State private var sharpLoaded = false
+
+    init(file: APIClient.RemoteFile, base: String,
+         neighbours: [APIClient.RemoteFile] = [],
+         onChanged: @escaping () -> Void) {
+        self.file = file
+        self.base = base
+        self.neighbours = neighbours
+        self.onChanged = onChanged
+        // Thumb on screen from the first frame when cached — the
+        // original then crossfades in, never a blank or a flash.
+        _image = State(initialValue: file.isPhoto
+            ? ThumbCache.shared.cachedImage(key: file.cacheKey, maxPixel: 800)
+            : nil)
+    }
     @State private var player: AVPlayer?
     @State private var loadingContent = true
     @State private var playerFailed = false
@@ -591,6 +674,10 @@ struct GalleryDetailView: View {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFit()
+                // Identity flips when the sharp original lands, so the
+                // thumb crossfades into it instead of snapping.
+                .id(sharpLoaded)
+                .transition(.opacity)
         } else if loadingContent {
             ProgressView().tint(.white)
         } else {
@@ -644,28 +731,50 @@ struct GalleryDetailView: View {
                 errorText = "الفيديو دا ياخذ وقت، حاول ثانية"
             }
         } else if file.isPhoto {
-            // Thumb first (instant), then the full photo replaces it.
-            // Full content can take a while cold (decrypt on Kali), so
-            // the user must see something immediately, never a blank.
-            if image == nil,
-               let data = await APIClient.thumbData(base: base, token: token,
-                                                    id: file.id) {
-                image = UIImage(data: data)
+            // The sharp original is requested IMMEDIATELY, in parallel
+            // with the thumb, at the highest task priority on the warm
+            // control session (disk-cached after first view). Before,
+            // the thumb download ran serially first and the original
+            // then paid a cold URLSession.shared connection — that
+            // serialization is exactly the "blurry for a while" delay.
+            async let originalTask = APIClient.contentData(
+                base: base, token: token, file: file)
+            if image == nil {
+                image = await APIClient.thumbImage(
+                    base: base, token: token, file: file, maxPixel: 800)
             }
-            if let url = APIClient.fileURL(base: base, id: file.id, what: "content") {
-                var request = URLRequest(url: url)
-                request.timeoutInterval = 120
-                request.setValue(token, forHTTPHeaderField: "X-App-Token")
-                if let (data, response) = try? await URLSession.shared.data(for: request),
-                   (response as? HTTPURLResponse)?.statusCode == 200,
-                   let full = UIImage(data: data) {
-                    image = full
+            if let data = await originalTask {
+                // Downsample to screen class (2800px) off-main: full
+                // 48MP decode is memory and hitch for zero visible
+                // gain at fit-to-screen. No zoom gesture exists yet;
+                // raise this if one is added.
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    ThumbCache.decode(data, maxPixel: 2800)
+                }.value
+                if let decoded {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        image = decoded
+                        sharpLoaded = true
+                    }
+                    prefetchNeighbours(token: token)
                     return
                 }
             }
             if image == nil {
                 errorText = "ما ظهرت الصورة، حاول ثانية"
+            } else {
+                prefetchNeighbours(token: token)
             }
+        }
+    }
+
+    /// After this photo is sharp, warm the neighbours' originals at
+    /// low priority so opening the next/previous photo is instant.
+    /// (There is no in-detail swipe paging yet; this serves the
+    /// open-close-open browsing pattern and any future paging.)
+    private func prefetchNeighbours(token: String) {
+        for neighbour in neighbours {
+            APIClient.prefetchOriginal(base: base, token: token, file: neighbour)
         }
     }
 
@@ -844,6 +953,7 @@ struct TrashView: View {
             files = try await APIClient.fetchTrash(base: resolved.base, token: token)
             errorText = nil
         } catch {
+            APIClient.invalidateResolvedBase()
             errorText = APIClient.friendly(error)
         }
     }

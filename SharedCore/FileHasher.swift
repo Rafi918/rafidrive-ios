@@ -9,7 +9,10 @@ enum FileHasher {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty {
+        // 4 MiB reads: a quarter of the syscalls/copies of 1 MiB, still
+        // flat memory. Hashing gates the upload start, so it should be
+        // as fast as the flash allows.
+        while let data = try handle.read(upToCount: 4 * 1024 * 1024), !data.isEmpty {
             hasher.update(data: data)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
@@ -32,12 +35,25 @@ enum UploadedRegistry {
         SharedConstants.storageBaseURL.appendingPathComponent("uploaded-hashes.json")
     }
 
+    // In-memory cache validated by (mtime, size) of the file. Without
+    // it, every startUpload re-read and re-decoded the whole registry
+    // (up to 20k entries) — with a bulk queue that is O(n^2) JSON work
+    // on the main actor before any byte moves. The stat check keeps
+    // the other process's writes (Share Extension) visible.
+    private static let lock = NSLock()
+    private static var cached: [String: Entry]?
+    private static var cachedStamp: (mtime: Date, size: Int64)?
+
     static func contains(hash: String) -> Bool {
-        load()[hash] != nil
+        lock.lock()
+        defer { lock.unlock() }
+        return loadLocked()[hash] != nil
     }
 
     static func record(hash: String, name: String, size: Int64) {
-        var entries = load()
+        lock.lock()
+        defer { lock.unlock() }
+        var entries = loadLocked()
         entries[hash] = Entry(name: name, size: size, uploadedAt: Date())
         if entries.count > maxEntries {
             let sorted = entries.sorted { $0.value.uploadedAt < $1.value.uploadedAt }
@@ -45,18 +61,43 @@ enum UploadedRegistry {
                 entries[key] = nil
             }
         }
-        save(entries)
+        saveLocked(entries)
+        cached = entries
+        cachedStamp = stamp()
     }
 
-    private static func load() -> [String: Entry] {
+    private static func stamp() -> (mtime: Date, size: Int64)? {
+        guard let url = fileURL,
+              let attributes = try? FileManager.default
+                  .attributesOfItem(atPath: url.path),
+              let mtime = attributes[.modificationDate] as? Date
+        else { return nil }
+        let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        return (mtime, size)
+    }
+
+    /// Caller must hold `lock`.
+    private static func loadLocked() -> [String: Entry] {
+        let current = stamp()
+        if let cached, let current, let cachedStamp,
+           current.mtime == cachedStamp.mtime, current.size == cachedStamp.size {
+            return cached
+        }
         guard let url = fileURL,
               let data = try? Data(contentsOf: url),
               let entries = try? JSONDecoder().decode([String: Entry].self, from: data)
-        else { return [:] }
+        else {
+            cached = [:]
+            cachedStamp = current
+            return [:]
+        }
+        cached = entries
+        cachedStamp = current
         return entries
     }
 
-    private static func save(_ entries: [String: Entry]) {
+    /// Caller must hold `lock`.
+    private static func saveLocked(_ entries: [String: Entry]) {
         guard let url = fileURL,
               let data = try? JSONEncoder().encode(entries) else { return }
         var coordinationError: NSError?

@@ -22,13 +22,32 @@ final class ContentTags: ObservableObject {
         guard !pending.isEmpty else { return }
         classifying = true
         Task {
-            for file in pending {
-                guard let data = await APIClient.thumbData(
-                    base: base, token: token, id: file.id),
-                      let image = UIImage(data: data),
-                      let cgImage = image.cgImage else { continue }
-                let tags = await Self.classify(cgImage: cgImage)
-                if !tags.isEmpty { tagsByID[file.id] = tags }
+            // Thumbs come through the shared cache (the grid usually
+            // fetched them already) and Vision runs 4-wide instead of
+            // strictly serially.
+            var index = 0
+            while index < pending.count {
+                let batch = Array(pending[index..<min(index + 4, pending.count)])
+                index += batch.count
+                let results = await withTaskGroup(
+                    of: (Int, [String]).self) { group in
+                    for file in batch {
+                        group.addTask {
+                            guard let image = await APIClient.thumbImage(
+                                base: base, token: token, file: file,
+                                maxPixel: 800, priority: .utility),
+                                  let cgImage = image.cgImage
+                            else { return (file.id, []) }
+                            return (file.id, await Self.classify(cgImage: cgImage))
+                        }
+                    }
+                    var collected: [(Int, [String])] = []
+                    for await result in group { collected.append(result) }
+                    return collected
+                }
+                for (id, tags) in results where !tags.isEmpty {
+                    tagsByID[id] = tags
+                }
             }
             classifying = false
         }
@@ -134,10 +153,13 @@ struct PeopleView: View {
             scanning = false
             return
         }
+        let candidates = Array(files.filter({ $0.thumb }).prefix(200))
+        APIClient.prefetchThumbs(base: base, token: token, files: candidates)
         var prints: [(file: APIClient.RemoteFile, print: VNFeaturePrintObservation)] = []
-        for file in files.filter({ $0.thumb }).prefix(200) {
-            guard let data = await APIClient.thumbData(base: base, token: token, id: file.id),
-                  let image = UIImage(data: data),
+        for file in candidates {
+            guard let image = await APIClient.thumbImage(
+                base: base, token: token, file: file,
+                maxPixel: 800, priority: .utility),
                   let cgImage = image.cgImage else { continue }
             if let print = await Self.faceFeaturePrint(cgImage: cgImage) {
                 prints.append((file, print))
@@ -292,8 +314,16 @@ struct MemoriesVideoView: View {
         guard files.indices.contains(index),
               let token = KeychainStore.appToken else { return }
         let file = files[index]
-        if let data = await APIClient.thumbData(base: base, token: token, id: file.id) {
-            image = UIImage(data: data)
+        image = await APIClient.thumbImage(base: base, token: token,
+                                           file: file, maxPixel: 800)
+        // Warm the next slide so the 3s cadence never waits on network.
+        if files.count > 1 {
+            let next = files[(index + 1) % files.count]
+            Task {
+                _ = await APIClient.thumbImage(base: base, token: token,
+                                               file: next, maxPixel: 800,
+                                               priority: .utility)
+            }
         }
     }
 }

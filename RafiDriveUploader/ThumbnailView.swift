@@ -11,6 +11,21 @@ struct ThumbnailView: View {
     let item: UploadItem
     @State private var image: UIImage?
 
+    /// Decoded thumbs in memory: rows scrolling back into view used
+    /// to re-read and re-decode the disk cache every appearance.
+    private static let memoryCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 200
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+
+    init(item: UploadItem) {
+        self.item = item
+        _image = State(initialValue: Self.memoryCache.object(
+            forKey: item.id.uuidString as NSString))
+    }
+
     var body: some View {
         Group {
             if let image {
@@ -58,17 +73,26 @@ struct ThumbnailView: View {
         }
     }
 
-    private var cacheURL: URL {
+    private static let thumbsDir: URL = {
         let dir = SharedConstants.storageBaseURL
             .appendingPathComponent("Thumbs", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("\(item.id.uuidString).jpg")
+        return dir
+    }()
+
+    private var cacheURL: URL {
+        Self.thumbsDir.appendingPathComponent("\(item.id.uuidString).jpg")
     }
 
     private func load() async {
-        guard isImage || isVideo else { return }
+        guard image == nil, isImage || isVideo else { return }
         let cache = cacheURL
-        if let cached = UIImage(contentsOfFile: cache.path) {
+        let key = item.id.uuidString as NSString
+        // Disk-cache decode off the main thread, display-ready.
+        if let cached = await Task.detached(priority: .utility, operation: {
+            UIImage(contentsOfFile: cache.path)?.preparingForDisplay()
+        }).value {
+            Self.memoryCache.setObject(cached, forKey: key)
             image = cached
             return
         }
@@ -82,6 +106,7 @@ struct ThumbnailView: View {
         if let jpeg = generated.jpegData(compressionQuality: 0.8) {
             try? jpeg.write(to: cache, options: .atomic)
         }
+        Self.memoryCache.setObject(generated, forKey: key)
         image = generated
     }
 

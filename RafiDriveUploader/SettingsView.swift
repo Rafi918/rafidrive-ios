@@ -247,8 +247,9 @@ struct SettingsView: View {
 
     private func save() {
         KeychainStore.serverURL = APIClient.normalizedBase(serverURL)
-        if !token.isEmpty { KeychainStore.appToken = token }
-        KeychainStore.folder = folder
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanToken.isEmpty { KeychainStore.appToken = cleanToken }
+        KeychainStore.folder = folder.trimmingCharacters(in: .whitespaces)
         savedCount += 1
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         Task {

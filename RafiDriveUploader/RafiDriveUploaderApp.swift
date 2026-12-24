@@ -1,4 +1,5 @@
 import BackgroundTasks
+import Foundation
 import SwiftUI
 import UserNotifications
 
@@ -58,13 +59,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         _ = UploadEngine.shared
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: SharedConstants.refreshTaskID, using: nil) { task in
-            task.expirationHandler = {
-                task.setTaskCompleted(success: false)
-            }
-            Task { @MainActor in
+            // setTaskCompleted must be called exactly once: the
+            // expiration handler and the work task race, and the
+            // loser must not complete it a second time.
+            let completion = BGCompletion(task: task)
+            let work = Task { @MainActor in
                 UploadEngine.shared.resumeQueue()
                 await BackupManager.shared.scanIfEnabled()
-                task.setTaskCompleted(success: true)
+                completion.finish(success: !Task.isCancelled)
+            }
+            task.expirationHandler = {
+                work.cancel()
+                completion.finish(success: false)
             }
             Self.scheduleRefresh()
         }
@@ -87,7 +93,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     static func scheduleRefresh() {
         let request = BGAppRefreshTaskRequest(identifier: SharedConstants.refreshTaskID)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
-        try? BGTaskScheduler.shared.submit(request)
+        do {
+            try BGTaskScheduler.shared.submit(request)
+        } catch {
+            // Not silent: without this, auto-backup simply never runs
+            // in the background and nobody knows why.
+            print("BGAppRefresh submit failed: \(error)")
+        }
     }
 
     // Show completion notifications even while the app is in the foreground.
@@ -95,5 +107,21 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                                 willPresent notification: UNNotification) async
         -> UNNotificationPresentationOptions {
         [.banner, .sound]
+    }
+}
+
+
+/// Exactly-once BGTask completion (expiration vs work race).
+private final class BGCompletion: @unchecked Sendable {
+    private let task: BGTask
+    private let lock = NSLock()
+    private var done = false
+    init(task: BGTask) { self.task = task }
+    func finish(success: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !done else { return }
+        done = true
+        task.setTaskCompleted(success: success)
     }
 }

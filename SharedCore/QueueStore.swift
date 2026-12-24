@@ -10,10 +10,21 @@ enum QueueStore {
 
     static func load() -> [UploadItem] {
         guard let url = fileURL,
-              let data = try? Data(contentsOf: url),
-              let items = try? JSONDecoder().decode([UploadItem].self, from: data)
-        else { return [] }
-        return items
+              let data = try? Data(contentsOf: url) else { return [] }
+        if let items = try? JSONDecoder().decode([UploadItem].self,
+                                                  from: data) {
+            return items
+        }
+        // Corrupt / schema-incompatible queue: preserve it for manual
+        // recovery instead of returning [] and letting the next save
+        // silently overwrite every queued upload.
+        if !data.isEmpty {
+            let stamp = Int(Date().timeIntervalSince1970)
+            let backup = url.deletingLastPathComponent()
+                .appendingPathComponent("queue-corrupt-\(stamp).json")
+            try? FileManager.default.moveItem(at: url, to: backup)
+        }
+        return []
     }
 
     static func save(_ items: [UploadItem]) {
@@ -36,13 +47,24 @@ enum QueueStore {
             throw ImportError.noStorage
         }
         let originalName = suggestedName ?? sourceURL.lastPathComponent
-        let safeName = originalName.isEmpty ? "file" : originalName
+        // A suggested name may contain path separators ("../x" from a
+        // share provider): keep only the final component so the copy
+        // can never land outside the Inbox.
+        let leaf = (originalName as NSString).lastPathComponent
+        let safeName = leaf.isEmpty || leaf == "." || leaf == ".."
+            ? "file" : leaf
         let storedName = "\(UUID().uuidString)-\(safeName)"
         let destination = inbox.appendingPathComponent(storedName)
 
         let needsScope = sourceURL.startAccessingSecurityScopedResource()
         defer { if needsScope { sourceURL.stopAccessingSecurityScopedResource() } }
-        try FileManager.default.copyItem(at: sourceURL, to: destination)
+        do {
+            try FileManager.default.copyItem(at: sourceURL, to: destination)
+        } catch {
+            // No partial orphan left in the Inbox on disk-full etc.
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
 
         let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
         let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0

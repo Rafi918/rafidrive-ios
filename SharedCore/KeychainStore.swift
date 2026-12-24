@@ -60,14 +60,27 @@ enum KeychainStore {
 
     private static func write(_ key: Key, _ value: String?) {
         let query = baseQuery(key)
-        SecItemDelete(query as CFDictionary)
-        guard let value, !value.isEmpty, let data = value.data(using: .utf8) else { return }
-        var attributes = query
-        attributes[kSecValueData as String] = data
-        // AfterFirstUnlock: background uploads must read the token while the
-        // phone is locked (after the first unlock since reboot).
-        // ThisDeviceOnly: credentials never leave this iPhone via backup.
-        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(attributes as CFDictionary, nil)
+        guard let value, !value.isEmpty,
+              let data = value.data(using: .utf8) else {
+            SecItemDelete(query as CFDictionary)
+            return
+        }
+        // Update first, add only if missing: delete-then-add loses the
+        // stored credential entirely if the add fails.
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            // AfterFirstUnlock: background uploads must read the token
+            // while the phone is locked (after first unlock since
+            // reboot). ThisDeviceOnly: never leaves via backup.
+            kSecAttrAccessible as String:
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(query as CFDictionary,
+                                   update as CFDictionary)
+        if status == errSecItemNotFound {
+            var attributes = query
+            for (k, v) in update { attributes[k] = v }
+            SecItemAdd(attributes as CFDictionary, nil)
+        }
     }
 }

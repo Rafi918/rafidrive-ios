@@ -1,4 +1,6 @@
 import Foundation
+import ImageIO
+import UIKit
 
 enum ConnectionKind: String {
     case unknown, lan, tunnel
@@ -48,10 +50,17 @@ enum APIError: LocalizedError {
 /// itself goes through the background URLSession in UploadEngine; these
 /// small JSON calls use a short-lived foreground session.
 enum APIClient {
+    /// One persistent foreground session for everything interactive
+    /// (gallery JSON, thumbs, full photos, downloads): connections —
+    /// and the HTTP/2 connection to the tunnel — stay warm and shared
+    /// instead of every screen paying a fresh handshake. 8 connections
+    /// per host keeps a thumb grid fed over plain HTTP/1.1 on the LAN;
+    /// over HTTPS URLSession multiplexes HTTP/2 streams itself.
     private static let controlSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         config.waitsForConnectivity = true
+        config.httpMaximumConnectionsPerHost = 8
         return URLSession(configuration: config)
     }()
 
@@ -61,18 +70,49 @@ enum APIClient {
         return value
     }
 
-    /// Try the LAN address first (1.5s budget); fall back to the tunnel URL
-    /// saved in Keychain. Both point at the same Kali server, so an
+    // Last resolved route, shared by engine + gallery + trash. Without
+    // it every gallery open away from home paid the full LAN ping
+    // timeout before loading anything. TTLs: LAN 60s (leaving home is
+    // noticed quickly), tunnel 180s (coming home still upgrades to LAN
+    // within minutes; the tunnel keeps working meanwhile). Any real
+    // request failure invalidates via invalidateResolvedBase().
+    private static let resolveLock = NSLock()
+    private static var resolvedCache: (base: String, kind: ConnectionKind, date: Date)?
+
+    static func invalidateResolvedBase() {
+        resolveLock.lock()
+        resolvedCache = nil
+        resolveLock.unlock()
+    }
+
+    /// Try the LAN address first (1s budget — LAN RTT is milliseconds,
+    /// 1s is already generous for a busy Kali); fall back to the tunnel
+    /// URL saved in Keychain. Both point at the same Kali server, so an
     /// upload_id created on one route is valid on the other.
     static func resolveBaseURL() async throws -> (base: String, kind: ConnectionKind) {
         guard let tunnel = KeychainStore.serverURL, !tunnel.isEmpty,
               let token = KeychainStore.appToken, !token.isEmpty else {
             throw APIError.notConfigured
         }
-        if await ping(base: SharedConstants.lanBaseURL, token: token, timeout: 1.5) {
-            return (SharedConstants.lanBaseURL, .lan)
+        resolveLock.lock()
+        let cached = resolvedCache
+        resolveLock.unlock()
+        if let cached {
+            let ttl: TimeInterval = cached.kind == .lan ? 60 : 180
+            if Date().timeIntervalSince(cached.date) < ttl {
+                return (cached.base, cached.kind)
+            }
         }
-        return (normalizedBase(tunnel), .tunnel)
+        let resolved: (base: String, kind: ConnectionKind)
+        if await ping(base: SharedConstants.lanBaseURL, token: token, timeout: 1.0) {
+            resolved = (SharedConstants.lanBaseURL, .lan)
+        } else {
+            resolved = (normalizedBase(tunnel), .tunnel)
+        }
+        resolveLock.lock()
+        resolvedCache = (resolved.base, resolved.kind, Date())
+        resolveLock.unlock()
+        return resolved
     }
 
     static func ping(base: String, token: String, timeout: TimeInterval) async -> Bool {
@@ -166,7 +206,9 @@ enum APIClient {
         ]
         guard let url = components?.url else { return false }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 10
+        // Optional probe gating the upload start: 5s is plenty for a
+        // LAN/tunnel round trip; slower than that, just upload.
+        request.timeoutInterval = 5
         request.setValue(token, forHTTPHeaderField: "X-App-Token")
         guard let (data, response) = try? await controlSession.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
@@ -219,6 +261,10 @@ enum APIClient {
         }
         var isPhoto: Bool { kind == "photo" }
         var isVideo: Bool { kind == "video" }
+        /// Stable identity for the thumb/original disk caches. Size +
+        /// creation time are included so a replaced file (same id,
+        /// new content) never serves a stale cached image.
+        var cacheKey: String { "\(id)-\(size)-\(Int(createdAt))" }
     }
 
     private struct FilesResponse: Decodable {
@@ -261,14 +307,139 @@ enum APIClient {
         URL(string: "\(normalizedBase(base))/api/app/file/\(id)/\(what)")
     }
 
-    static func thumbData(base: String, token: String, id: Int) async -> Data? {
-        guard let url = fileURL(base: base, id: id, what: "thumb") else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 20
-        request.setValue(token, forHTTPHeaderField: "X-App-Token")
-        guard let (data, response) = try? await controlSession.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return data
+    /// Thumbnail bytes through the disk cache + in-flight coalescing:
+    /// grid, memories strip, detail and on-device AI all share one
+    /// fetch per file instead of re-downloading on every appearance.
+    static func thumbData(base: String, token: String, id: Int,
+                          cacheKey: String? = nil,
+                          priority: TaskPriority = .userInitiated) async -> Data? {
+        await ThumbCache.shared.data(key: cacheKey ?? "\(id)", priority: priority) {
+            guard let url = fileURL(base: base, id: id, what: "thumb") else { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 20
+            request.setValue(token, forHTTPHeaderField: "X-App-Token")
+            return await fetchData(request, priority: URLSessionTask.defaultPriority)
+        }
+    }
+
+    /// Decoded, downsampled, display-ready thumbnail. Memory-cache
+    /// hits return synchronously via ThumbCache.cachedImage so cells
+    /// never flash a placeholder on scroll-back.
+    static func thumbImage(base: String, token: String, file: RemoteFile,
+                           maxPixel: Int = 384,
+                           priority: TaskPriority = .userInitiated) async -> UIImage? {
+        await ThumbCache.shared.image(key: file.cacheKey, maxPixel: maxPixel,
+                                      priority: priority) {
+            await thumbData(base: base, token: token, id: file.id,
+                            cacheKey: file.cacheKey, priority: priority)
+        }
+    }
+
+    /// Warm the thumb cache ahead of the scroll position. Bounded
+    /// concurrency, utility priority, already-cached files skipped —
+    /// prefetch must never compete with what is on screen.
+    static func prefetchThumbs(base: String, token: String,
+                               files: [RemoteFile]) {
+        let pending = files.filter {
+            $0.thumb && ThumbCache.shared.cachedImage(key: $0.cacheKey,
+                                                      maxPixel: 384) == nil
+        }
+        guard !pending.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            var index = 0
+            while index < pending.count {
+                let batch = Array(pending[index..<min(index + 6, pending.count)])
+                index += batch.count
+                await withTaskGroup(of: Void.self) { group in
+                    for file in batch {
+                        group.addTask {
+                            _ = await thumbImage(base: base, token: token,
+                                                 file: file, priority: .utility)
+                        }
+                    }
+                }
+            }
+            ThumbCache.shared.pruneIfNeeded()
+        }
+    }
+
+    /// Full original bytes for the detail view: disk-cached (reopening
+    /// a viewed photo is instant, no re-download), fetched at the
+    /// highest task priority on the warm control session so the sharp
+    /// image replaces the thumb as fast as the link allows. Photos
+    /// over the cache cap still load, they just are not stored.
+    static func contentData(base: String, token: String,
+                            file: RemoteFile) async -> Data? {
+        await OriginalCache.shared.data(key: file.cacheKey,
+                                        storeLimit: OriginalCache.maxItemBytes) {
+            guard let url = fileURL(base: base, id: file.id, what: "content")
+            else { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 120
+            request.networkServiceType = .responsiveData
+            request.setValue(token, forHTTPHeaderField: "X-App-Token")
+            return await fetchData(request, priority: URLSessionTask.highPriority)
+        }
+    }
+
+    /// Prefetch a neighbour's original into the disk cache at low
+    /// priority, after the on-screen photo has loaded. Photos only,
+    /// size-capped: prefetching a 500MB video would be theft, not help.
+    static func prefetchOriginal(base: String, token: String,
+                                 file: RemoteFile) {
+        guard file.isPhoto, file.size <= OriginalCache.maxItemBytes,
+              !OriginalCache.shared.hasCached(key: file.cacheKey) else { return }
+        Task.detached(priority: .utility) {
+            _ = await OriginalCache.shared.data(
+                key: file.cacheKey, storeLimit: OriginalCache.maxItemBytes,
+                priority: .utility) {
+                guard let url = fileURL(base: base, id: file.id, what: "content")
+                else { return nil }
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 120
+                request.networkServiceType = .background
+                request.setValue(token, forHTTPHeaderField: "X-App-Token")
+                return await fetchData(request, priority: URLSessionTask.lowPriority)
+            }
+            OriginalCache.shared.pruneIfNeeded()
+        }
+    }
+
+    /// dataTask with an explicit priority (the async data(for:) API
+    /// cannot set one) and real cancellation when the caller goes away.
+    private static func fetchData(_ request: URLRequest,
+                                  priority: Float) async -> Data? {
+        final class TaskBox {
+            private let lock = NSLock()
+            private var task: URLSessionDataTask?
+            func set(_ task: URLSessionDataTask) {
+                lock.lock(); self.task = task; lock.unlock()
+            }
+            func cancel() {
+                lock.lock(); let task = self.task; lock.unlock()
+                task?.cancel()
+            }
+        }
+        let box = TaskBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let task = controlSession.dataTask(with: request) { data, response, _ in
+                    guard let data,
+                          (response as? HTTPURLResponse)?.statusCode == 200
+                    else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    continuation.resume(returning: data)
+                }
+                task.priority = priority
+                box.set(task)
+                if Task.isCancelled { task.cancel() }
+                task.resume()
+            }
+        } onCancel: {
+            box.cancel()
+        }
     }
 
     /// Full download to a temp file (for share sheet / save). Foreground
@@ -285,12 +456,19 @@ enum APIClient {
               (200..<300).contains(http.statusCode) else {
             throw APIError.http((response as? HTTPURLResponse)?.statusCode ?? 0, "")
         }
+        // Unique directory per download + leaf name only: a server
+        // name containing "../" must not escape the downloads folder
+        // (removeItem below would delete whatever it pointed at),
+        // and concurrent downloads of same-named files must not
+        // delete each other's result before the share sheet reads it.
+        let leaf = (file.name as NSString).lastPathComponent
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("rafidrive-downloads", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory,
                                                 withIntermediateDirectories: true)
-        let destination = directory.appendingPathComponent(file.name)
-        try? FileManager.default.removeItem(at: destination)
+        let destination = directory
+            .appendingPathComponent(leaf.isEmpty ? "file" : leaf)
         try FileManager.default.moveItem(at: tempURL, to: destination)
         return destination
     }
@@ -415,4 +593,197 @@ enum APIClient {
         }
         return "صار خطأ، حاول ثانية"
     }
+}
+
+// MARK: - Disk image caches (thumbs + viewed originals)
+
+/// Disk-backed data cache with in-flight coalescing and short
+/// negative caching. One fetch per key no matter how many screens ask
+/// at once; failures are remembered for 60s so a missing thumb does
+/// not refetch on every scroll pass. Lives in Caches: the system may
+/// purge it under storage pressure, which is fine — it is a cache,
+/// never the only copy of anything.
+class DiskDataCache {
+    private let directory: URL
+    private let maxTotalBytes: Int64
+    private let maxFiles: Int
+    private let lock = NSLock()
+    private var inflight: [String: (id: UUID, task: Task<Data?, Never>)] = [:]
+    private var failures: [String: Date] = [:]
+    private var lastPrune = Date.distantPast
+
+    init(directoryName: String, maxTotalBytes: Int64, maxFiles: Int) {
+        let caches = FileManager.default.urls(for: .cachesDirectory,
+                                              in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        directory = caches.appendingPathComponent(directoryName, isDirectory: true)
+        self.maxTotalBytes = maxTotalBytes
+        self.maxFiles = maxFiles
+    }
+
+    private func fileURL(forKey key: String) -> URL {
+        let safe = key.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        return directory.appendingPathComponent(safe.isEmpty ? "item" : safe)
+    }
+
+    func hasCached(key: String) -> Bool {
+        FileManager.default.fileExists(atPath: fileURL(forKey: key).path)
+    }
+
+    /// Cached bytes if present, else one coalesced fetch whose result
+    /// is stored (when within `storeLimit`) before being returned.
+    func data(key: String, storeLimit: Int64 = Int64.max,
+              priority: TaskPriority = .userInitiated,
+              fetch: @escaping @Sendable () async -> Data?) async -> Data? {
+        let url = fileURL(forKey: key)
+        lock.lock()
+        if let existing = inflight[key] {
+            lock.unlock()
+            return await existing.task.value
+        }
+        if let failedAt = failures[key],
+           Date().timeIntervalSince(failedAt) < 60 {
+            lock.unlock()
+            return nil
+        }
+        let directory = self.directory
+        let task = Task<Data?, Never>.detached(priority: priority) {
+            if let data = try? Data(contentsOf: url), !data.isEmpty {
+                return data
+            }
+            guard let data = await fetch(), !data.isEmpty else { return nil }
+            if Int64(data.count) <= storeLimit {
+                try? FileManager.default.createDirectory(
+                    at: directory, withIntermediateDirectories: true)
+                try? data.write(to: url, options: .atomic)
+            }
+            return data
+        }
+        let token = UUID()
+        inflight[key] = (token, task)
+        lock.unlock()
+
+        let result = await task.value
+        lock.lock()
+        if inflight[key]?.id == token {
+            inflight[key] = nil
+            failures[key] = result == nil ? Date() : nil
+        }
+        lock.unlock()
+        return result
+    }
+
+    /// Trim oldest files when over budget. Throttled, off-main, and
+    /// only ever called from prefetch paths — never on a view's path.
+    func pruneIfNeeded() {
+        lock.lock()
+        guard Date().timeIntervalSince(lastPrune) > 600 else {
+            lock.unlock()
+            return
+        }
+        lastPrune = Date()
+        lock.unlock()
+        let directory = self.directory
+        let maxTotalBytes = self.maxTotalBytes
+        let maxFiles = self.maxFiles
+        Task.detached(priority: .utility) {
+            let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
+            guard let urls = try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: keys) else { return }
+            var entries: [(url: URL, size: Int64, date: Date)] = []
+            var total: Int64 = 0
+            for url in urls {
+                let values = try? url.resourceValues(forKeys: Set(keys))
+                let size = Int64(values?.fileSize ?? 0)
+                entries.append((url, size,
+                                values?.contentModificationDate ?? .distantPast))
+                total += size
+            }
+            guard total > maxTotalBytes || entries.count > maxFiles else { return }
+            entries.sort { $0.date < $1.date }
+            var remaining = entries.count
+            for entry in entries
+            where total > maxTotalBytes * 4 / 5 || remaining > maxFiles * 4 / 5 {
+                try? FileManager.default.removeItem(at: entry.url)
+                total -= entry.size
+                remaining -= 1
+            }
+        }
+    }
+}
+
+/// Thumbnails: disk data cache + decoded-image memory cache.
+/// Decoding is downsampled to the display size and prepared for
+/// display off the main thread, so scrolling never pays a full-size
+/// decode hitch and memory stays flat.
+final class ThumbCache: DiskDataCache {
+    static let shared = ThumbCache()
+
+    private let images: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 400
+        cache.totalCostLimit = 96 * 1024 * 1024
+        return cache
+    }()
+
+    private init() {
+        super.init(directoryName: "RafiDriveThumbs",
+                   maxTotalBytes: 256 * 1024 * 1024, maxFiles: 4000)
+    }
+
+    private func imageKey(_ key: String, _ maxPixel: Int) -> NSString {
+        "\(key)@\(maxPixel)" as NSString
+    }
+
+    /// Synchronous memory hit for cell init — no placeholder flash.
+    func cachedImage(key: String, maxPixel: Int) -> UIImage? {
+        images.object(forKey: imageKey(key, maxPixel))
+    }
+
+    func image(key: String, maxPixel: Int,
+               priority: TaskPriority = .userInitiated,
+               fetchData: @escaping @Sendable () async -> Data?) async -> UIImage? {
+        if let cached = cachedImage(key: key, maxPixel: maxPixel) {
+            return cached
+        }
+        guard let data = await fetchData() else { return nil }
+        let decoded = await Task.detached(priority: priority) {
+            Self.decode(data, maxPixel: maxPixel)
+        }.value
+        if let decoded {
+            let width = Int(decoded.size.width * decoded.scale)
+            let height = Int(decoded.size.height * decoded.scale)
+            images.setObject(decoded, forKey: imageKey(key, maxPixel),
+                             cost: max(1, width * height * 4))
+        }
+        return decoded
+    }
+
+    /// ImageIO downsample + immediate decode: only the pixels that
+    /// will be shown are ever materialised.
+    nonisolated static func decode(_ data: Data, maxPixel: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil)
+        else { return UIImage(data: data) }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, options as CFDictionary)
+        else { return UIImage(data: data) }
+        let image = UIImage(cgImage: cg)
+        return image.preparingForDisplay() ?? image
+    }
+}
+
+/// Viewed photo originals on disk: reopening is instant and the
+/// sharp image does not re-download. Capped per item and in total;
+/// videos are never stored here (they stream).
+enum OriginalCache {
+    static let shared = DiskDataCache(directoryName: "RafiDriveOriginals",
+                                      maxTotalBytes: 600 * 1024 * 1024,
+                                      maxFiles: 1000)
+    static let maxItemBytes: Int64 = 48 * 1024 * 1024
 }

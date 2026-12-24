@@ -399,7 +399,9 @@ struct ContentView: View {
     }
 
     private var queueList: some View {
-        VStack(spacing: 10) {
+        // Lazy: only on-screen rows are built. A plain VStack built
+        // every row (and its thumbnail task) for the whole queue.
+        LazyVStack(spacing: 10) {
             ForEach(visibleItems) { item in
                 UploadRow(item: item)
                     .environmentObject(engine)
@@ -473,19 +475,33 @@ struct ContentView: View {
     private func importPhotos(_ items: [PhotosPickerItem]) {
         isImporting = true
         Task {
-            var urls: [URL] = []
+            // Load transferables 4-wide: a bulk pick used to copy out
+            // of Photos strictly one file at a time. Order preserved.
+            var slots: [URL?] = Array(repeating: nil, count: items.count)
             var failures = 0
-            for item in items {
-                do {
-                    if let picked = try await item.loadTransferable(type: PickedFile.self) {
-                        urls.append(picked.url)
-                    } else {
-                        failures += 1
+            var index = 0
+            while index < items.count {
+                let batch = Array(items[index..<min(index + 4, items.count)])
+                let results = await withTaskGroup(
+                    of: (Int, URL?).self) { group in
+                    for (offset, item) in batch.enumerated() {
+                        group.addTask {
+                            let picked = try? await item.loadTransferable(
+                                type: PickedFile.self)
+                            return (offset, picked?.url)
+                        }
                     }
-                } catch {
-                    failures += 1
+                    var collected: [(Int, URL?)] = []
+                    for await result in group { collected.append(result) }
+                    return collected
                 }
+                for (offset, url) in results {
+                    if let url { slots[index + offset] = url }
+                    else { failures += 1 }
+                }
+                index += batch.count
             }
+            let urls = slots.compactMap { $0 }
             if failures > 0 {
                 engine.lastImportError = "تعذّر تجهيز \(failures) عنصر من المعرض."
             }

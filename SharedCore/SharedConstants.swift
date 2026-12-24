@@ -14,7 +14,11 @@ enum SharedConstants {
     static let oneShotLimit: Int64 = 8 * 1024 * 1024
     /// Default chunk size; the server may override it in the init response.
     static let defaultChunkSize: Int64 = 8 * 1024 * 1024
-    static let maxParallelChunks = 4
+    /// Parallel chunk connections per host. 6 (browser-class) fills a
+    /// LAN link and a high-latency tunnel better than 4 without flooding
+    /// the Kali server or the background daemon; over the tunnel HTTP/2
+    /// multiplexes streams on fewer connections anyway.
+    static let maxParallelChunks = 6
 
     /// LAN address of the Kali server. Tried first with a short timeout;
     /// the tunnel URL from Keychain is the fallback.
