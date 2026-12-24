@@ -4,6 +4,22 @@
 عربي RTL، Liquid Glass على iOS 26+ مع fallback، بلا كلام زايد.
 لا أسرار بالكود: أول تشغيل يطلب رابط الخادم والتوكن ويحفظهما في Keychain.
 
+**العربية** · [English](README.en.md)
+
+## لقطات
+
+<p align="center">
+  <img src="docs/screenshots/01-gallery.png" width="260" alt="المعرض">
+  <img src="docs/screenshots/02-upload.png" width="260" alt="الرفع بالخلفية">
+  <img src="docs/screenshots/03-details.png" width="260" alt="تفاصيل ملف موثّق">
+</p>
+
+لقطات تسويقية مرسومة برمجياً ببيانات تجريبية فقط
+([`scripts/generate_screenshots.py`](scripts/generate_screenshots.py)) —
+لا صور حقيقية ولا أسماء ملفات حقيقية فيها أبداً. الأيقونة أيضاً مولّدة
+برمجياً بنفس الهوية الزجاجية
+([`scripts/generate_icon.py`](scripts/generate_icon.py)).
+
 ## البناء
 
 يحتاج Mac مع **Xcode 26+** (iOS 26 SDK من أجل Liquid Glass؛ هدف النشر iOS 17).
@@ -168,4 +184,6 @@ WidgetExtension/             Widget + Live Activity/Dynamic Island
 SharedCore/                  ثوابت، Keychain، نماذج، قائمة، بصمة، سجل تكرار
 SharedEngine/                محرك الرفع الخلفي، عميل API، مراقب الشبكة
 scripts/generate_icon.py     توليد الأيقونة (Pillow)
+scripts/generate_screenshots.py  لقطات تسويقية ببيانات تجريبية (Pillow)
+docs/screenshots/            اللقطات المولّدة (بيانات تجريبية فقط)
 ```
