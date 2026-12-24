@@ -82,9 +82,10 @@ final class UploadEngine: NSObject, ObservableObject {
     func addFiles(urls: [URL], folder: String) async {
         var imported: [UploadItem] = []
         for url in urls {
-            if let item = try? await Task.detached(priority: .userInitiated) {
+            let importTask = Task.detached(priority: .userInitiated) {
                 try QueueStore.importFile(from: url, folder: folder)
-            }.value {
+            }
+            if let item = try? await importTask.value {
                 imported.append(item)
             }
         }
