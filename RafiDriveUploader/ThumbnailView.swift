@@ -19,7 +19,7 @@ struct ThumbnailView: View {
                     .scaledToFill()
             } else {
                 ZStack {
-                    Color.quaternary.opacity(0.5)
+                    Color.secondary.opacity(0.15)
                     Image(systemName: fallbackIcon)
                         .foregroundStyle(item.state == .failed ? Color.red : Color.rafiAccent)
                 }
