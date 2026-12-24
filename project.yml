@@ -6,6 +6,16 @@
 # XcodeGen regenerates those files on every generate, wiping the
 # hand-written keys (NSExtension, BGTaskSchedulerPermittedIdentifiers,
 # app groups, keychain groups).
+#
+# CRITICAL (round-2 fix): each target's source directory CONTAINS its
+# Info.plist + .entitlements. If XcodeGen sweeps them into the target's
+# Copy Bundle Resources phase, the build dies with
+#   error: Multiple commands produce '.../RafiDriveUploader.app/Info.plist'
+# (copy command vs ProcessInfoPlistFile) -> xcodebuild exit 65, before any
+# Swift compiles. The `excludes:` on every target directory below keep
+# them out of all build phases; INFOPLIST_FILE / CODE_SIGN_ENTITLEMENTS
+# still read them from disk. PrivacyInfo.xcprivacy and Assets.xcassets
+# must stay included (one per target, copied to the bundle root).
 name: RafiDriveUploader
 options:
   bundleIdPrefix: me.devrafi
@@ -22,6 +32,10 @@ settings:
     # 5.0 (not 6.0): the code relies on Swift 5 concurrency leniency.
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
+    # Deprecation/concurrency warnings must never fail the archive
+    # (explicit, in case a future Xcode/XcodeGen flips a default).
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: "NO"
+    GCC_TREAT_WARNINGS_AS_ERRORS: "NO"
     MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: "1"
     TARGETED_DEVICE_FAMILY: "1"
@@ -35,7 +49,12 @@ targets:
     type: application
     platform: iOS
     sources:
-      - RafiDriveUploader
+      - path: RafiDriveUploader
+        excludes:
+          - "Info.plist"
+          - "**/Info.plist"
+          - "*.entitlements"
+          - "**/*.entitlements"
       - SharedCore
       - SharedEngine
     settings:
@@ -56,7 +75,12 @@ targets:
     type: app-extension
     platform: iOS
     sources:
-      - ShareExtension
+      - path: ShareExtension
+        excludes:
+          - "Info.plist"
+          - "**/Info.plist"
+          - "*.entitlements"
+          - "**/*.entitlements"
       - SharedCore
       - SharedEngine
     settings:
@@ -73,7 +97,12 @@ targets:
     type: app-extension
     platform: iOS
     sources:
-      - WidgetExtension
+      - path: WidgetExtension
+        excludes:
+          - "Info.plist"
+          - "**/Info.plist"
+          - "*.entitlements"
+          - "**/*.entitlements"
       - SharedCore
     settings:
       base:

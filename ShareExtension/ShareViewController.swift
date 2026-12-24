@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -99,10 +100,10 @@ final class ShareModel: ObservableObject {
                 if states.contains(.uploading) {
                     // Uploading for a moment with tasks created is enough;
                     // background session owns the transfer from here.
-                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    try? await Task.sleep(for: .milliseconds(700))
                     break
                 }
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                try? await Task.sleep(for: .milliseconds(100))
             }
             finish()
         }

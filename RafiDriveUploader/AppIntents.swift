@@ -7,6 +7,10 @@ import Foundation
 struct UploadFileIntent: AppIntent {
     static var title: LocalizedStringResource = "رفع إلى RafiDrive"
     static var description = IntentDescription("يرفع ملفاً إلى خادم RafiDrive بالخلفية.")
+    // iOS 26+ execution mode; openAppWhenRun (deprecated in 26) stays for
+    // iOS 17-25, where supportedModes does not exist. Both must agree.
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes { .background }
     static var openAppWhenRun: Bool = false
 
     @Parameter(title: "الملف")
@@ -42,6 +46,9 @@ struct UploadFileIntent: AppIntent {
 
 struct OpenQueueIntent: AppIntent {
     static var title: LocalizedStringResource = "فتح قائمة الرفع"
+    static var description = IntentDescription("يفتح RafiDrive على قائمة الرفع.")
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes { .foreground }
     static var openAppWhenRun: Bool = true
 
     func perform() async throws -> some IntentResult {

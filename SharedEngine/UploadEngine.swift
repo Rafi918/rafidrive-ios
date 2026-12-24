@@ -422,7 +422,7 @@ final class UploadEngine: NSObject, ObservableObject {
             }
             persist()
             Task {
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                try? await Task.sleep(for: .seconds(delay))
                 processQueue()
             }
         } else {

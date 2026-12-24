@@ -196,7 +196,7 @@ final class BackupManager: NSObject, ObservableObject, PHPhotoLibraryChangeObser
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
         Task { @MainActor in
             // Small debounce: bursts (e.g. importing 50 photos) scan once.
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            try? await Task.sleep(for: .seconds(2))
             await BackupManager.shared.scan()
         }
     }
