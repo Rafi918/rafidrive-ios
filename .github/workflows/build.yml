@@ -1,0 +1,72 @@
+name: Build unsigned IPA
+
+"on":
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (Xcode 27.2, unsigned)
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Select Xcode 27.2
+        run: |
+          set -euo pipefail
+          if [ -d /Applications/Xcode_27.2.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app
+          fi
+          xcodebuild -version
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen --version
+      - name: Generate app icon
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pillow || python3 -m pip install --quiet --break-system-packages pillow
+          python3 scripts/generate_icon.py
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec project.yml
+          ls -d *.xcodeproj
+      - name: Archive unsigned
+        run: |
+          set -euo pipefail
+          PROJECT="$(ls -d *.xcodeproj | head -n 1)"
+          SCHEME="$(xcodebuild -list -json -project "$PROJECT" | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d.get("project",{}).get("schemes",[]); print(s[0] if s else "")')"
+          echo "Project=$PROJECT Scheme=$SCHEME"
+          mkdir -p build
+          xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -archivePath build/RafiDrive.xcarchive -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" | tee build/xcodebuild.log
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="$(find build/RafiDrive.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -n 1)"
+          test -n "$APP"
+          rm -rf build/Payload && mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          (cd build && zip -qry RafiDrive-unsigned.ipa Payload)
+          ls -lh build/RafiDrive-unsigned.ipa
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rafidrive-unsigned-ipa
+          path: build/RafiDrive-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" build/RafiDrive-unsigned.ipa --verify-tag --title "RafiDrive $GITHUB_REF_NAME" --notes "Unsigned IPA. Sign before installing." || gh release upload "$GITHUB_REF_NAME" build/RafiDrive-unsigned.ipa --clobber
