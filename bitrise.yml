@@ -34,16 +34,23 @@ workflows:
             grep -E "error:|BUILD FAILED|ARCHIVE SUCCEEDED" build/xcodebuild.log | head -50 || true
             cp build/xcodebuild.log "$BITRISE_DEPLOY_DIR/xcodebuild.log" || true
             if [ "$STATUS" -ne 0 ]; then exit "$STATUS"; fi
-            APP="$(find build/RafiDrive.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -n 1)"
+            set -e
+            echo "=== archive tree ==="
+            find build/RafiDrive.xcarchive -maxdepth 4 | head -50
+            APP="$(find build/RafiDrive.xcarchive -maxdepth 5 -name '*.app' -type d | head -n 1)"
+            echo "APP=$APP"
             test -n "$APP"
-            rm -rf build/Payload && mkdir -p build/Payload
+            rm -rf build/Payload build/RafiDrive-unsigned.ipa
+            mkdir -p build/Payload
             cp -R "$APP" build/Payload/
             (cd build && zip -qry RafiDrive-unsigned.ipa Payload)
-            cp build/RafiDrive-unsigned.ipa "$BITRISE_DEPLOY_DIR/"
+            test -s build/RafiDrive-unsigned.ipa
+            cp build/RafiDrive-unsigned.ipa "$BITRISE_DEPLOY_DIR/RafiDrive-unsigned.ipa"
+            echo "=== deploy dir ==="
             ls -lh "$BITRISE_DEPLOY_DIR"
+            test -s "$BITRISE_DEPLOY_DIR/RafiDrive-unsigned.ipa"
     - deploy-to-bitrise-io@2:
         inputs:
-        - deploy_path: "$BITRISE_DEPLOY_DIR"
         - is_enable_public_page: "false"
         - notify_email_list: ""
         - notify_user_groups: none
