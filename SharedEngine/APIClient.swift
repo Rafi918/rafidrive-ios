@@ -188,6 +188,152 @@ enum APIClient {
         return try? JSONDecoder().decode(ServerStats.self, from: data)
     }
 
+    // MARK: - Gallery (app-token lane)
+
+    struct RemoteFile: Decodable, Identifiable, Hashable {
+        let id: Int
+        let path: String
+        let name: String
+        let folder: String
+        let size: Int64
+        let verified: Bool
+        let createdAt: Double
+        let kind: String          // photo | video | file
+        let w: Int?
+        let h: Int?
+        let duration: Double?
+        let thumb: Bool
+        enum CodingKeys: String, CodingKey {
+            case id, path, name, folder, size, verified, kind, w, h
+            case duration, thumb
+            case createdAt = "created_at"
+        }
+        var isPhoto: Bool { kind == "photo" }
+        var isVideo: Bool { kind == "video" }
+    }
+
+    private struct FilesResponse: Decodable {
+        let files: [RemoteFile]
+        let folders: [String]?
+    }
+
+    static func fetchFiles(base: String, token: String,
+                           filter: String = "all", query: String = "")
+        async throws -> (files: [RemoteFile], folders: [String]) {
+        var components = URLComponents(string: "\(normalizedBase(base))/api/app/files")
+        components?.queryItems = [
+            URLQueryItem(name: "filter", value: filter),
+            URLQueryItem(name: "q", value: query),
+        ]
+        guard let url = components?.url else { throw APIError.badResponse }
+        let data = try await getData(url: url, token: token)
+        guard let decoded = try? JSONDecoder().decode(FilesResponse.self, from: data)
+        else { throw APIError.badResponse }
+        return (decoded.files, decoded.folders ?? [])
+    }
+
+    static func fetchTrash(base: String, token: String) async throws -> [RemoteFile] {
+        guard let url = URL(string: "\(normalizedBase(base))/api/app/trash")
+        else { throw APIError.badResponse }
+        let data = try await getData(url: url, token: token)
+        guard let decoded = try? JSONDecoder().decode(FilesResponse.self, from: data)
+        else { throw APIError.badResponse }
+        return decoded.files
+    }
+
+    static func deleteOrRestore(base: String, token: String,
+                                id: Int, restore: Bool) async throws {
+        let action = restore ? "restore" : "delete"
+        _ = try await postJSON(base: base, path: "/api/app/file/\(id)/\(action)",
+                               token: token, body: Data("{}".utf8))
+    }
+
+    static func fileURL(base: String, id: Int, what: String) -> URL? {
+        URL(string: "\(normalizedBase(base))/api/app/file/\(id)/\(what)")
+    }
+
+    static func thumbData(base: String, token: String, id: Int) async -> Data? {
+        guard let url = fileURL(base: base, id: id, what: "thumb") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue(token, forHTTPHeaderField: "X-App-Token")
+        guard let (data, response) = try? await controlSession.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return data
+    }
+
+    /// Full download to a temp file (for share sheet / save). Foreground
+    /// session; the server streams decrypted chunks with Range support.
+    static func downloadFile(base: String, token: String,
+                             file: RemoteFile) async throws -> URL {
+        guard let url = fileURL(base: base, id: file.id, what: "download")
+        else { throw APIError.badResponse }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 3600
+        request.setValue(token, forHTTPHeaderField: "X-App-Token")
+        let (tempURL, response) = try await controlSession.download(for: request)
+        guard let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            throw APIError.http((response as? HTTPURLResponse)?.statusCode ?? 0, "")
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rafidrive-downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory,
+                                                withIntermediateDirectories: true)
+        let destination = directory.appendingPathComponent(file.name)
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.moveItem(at: tempURL, to: destination)
+        return destination
+    }
+
+    private struct ShareRequest: Encodable {
+        let fileID: Int
+        let hours: Int
+        enum CodingKeys: String, CodingKey {
+            case fileID = "file_id"
+            case hours
+        }
+    }
+    private struct ShareResponse: Decodable { let path: String }
+
+    /// Expiring public link for one file; returns the /s/<token> path.
+    static func createShareLink(base: String, token: String,
+                                fileID: Int, hours: Int) async throws -> String {
+        let body = try JSONEncoder().encode(
+            ShareRequest(fileID: fileID, hours: hours))
+        let data = try await postJSON(base: base, path: "/api/app/share",
+                                      token: token, body: body)
+        guard let decoded = try? JSONDecoder().decode(ShareResponse.self, from: data)
+        else { throw APIError.badResponse }
+        return decoded.path
+    }
+
+    private struct AlbumShareRequest: Encodable {
+        let folder: String
+        let hours: Int
+    }
+
+    /// Expiring link that downloads the whole album as a zip.
+    static func createAlbumShareLink(base: String, token: String,
+                                     folder: String, hours: Int) async throws -> String {
+        let body = try JSONEncoder().encode(
+            AlbumShareRequest(folder: folder, hours: hours))
+        let data = try await postJSON(base: base, path: "/api/app/share",
+                                      token: token, body: body)
+        guard let decoded = try? JSONDecoder().decode(ShareResponse.self, from: data)
+        else { throw APIError.badResponse }
+        return decoded.path
+    }
+
+    private static func getData(url: URL, token: String) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        request.setValue(token, forHTTPHeaderField: "X-App-Token")
+        let (data, response) = try await controlSession.data(for: request)
+        try validate(response, data: data)
+        return data
+    }
+
     // MARK: - Data-plane requests (executed by the background session)
 
     static func oneShotRequest(base: String, token: String, item: UploadItem) -> URLRequest? {

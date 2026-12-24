@@ -7,10 +7,30 @@ struct RafiDriveUploaderApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var engine = UploadEngine.shared
     @Environment(\.scenePhase) private var scenePhase
+    @State private var locked = AutoBackupStore.biometricLock
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            Group {
+                if locked {
+                    LockView { locked = false }
+                } else {
+                    TabView {
+                        ContentView()
+                            .tabItem {
+                                Label("الرفع", systemImage: "arrow.up.circle.fill")
+                            }
+                        GalleryView()
+                            .tabItem {
+                                Label("المعرض", systemImage: "photo.on.rectangle.angled")
+                            }
+                        TrashView()
+                            .tabItem {
+                                Label("المهملات", systemImage: "trash.fill")
+                            }
+                    }
+                }
+            }
                 .environmentObject(engine)
                 // Arabic-first UI, right-to-left everywhere.
                 .environment(\.layoutDirection, .rightToLeft)
@@ -22,6 +42,7 @@ struct RafiDriveUploaderApp: App {
                         Task { await engine.refreshConnection() }
                     } else if phase == .background {
                         AppDelegate.scheduleRefresh()
+                        if AutoBackupStore.biometricLock { locked = true }
                     }
                 }
         }

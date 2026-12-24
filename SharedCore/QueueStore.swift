@@ -61,20 +61,30 @@ enum QueueStore {
 /// Snapshot the widget reads. Written by the engine, read by the widget —
 /// the widget never touches the queue file itself.
 enum WidgetSnapshot {
-    static func write(progress: Double, done: Int, total: Int, currentName: String) {
+    static func write(progress: Double, done: Int, total: Int, currentName: String,
+                      lastDoneName: String = "", statusText: String = "") {
         guard let defaults = SharedConstants.sharedDefaults else { return }
         defaults.set(progress, forKey: "snapshotProgress")
         defaults.set(done, forKey: "snapshotDone")
         defaults.set(total, forKey: "snapshotTotal")
         defaults.set(currentName, forKey: "snapshotName")
+        if !lastDoneName.isEmpty {
+            defaults.set(lastDoneName, forKey: "snapshotLastDone")
+        }
+        defaults.set(statusText, forKey: "snapshotStatus")
         defaults.set(Date().timeIntervalSince1970, forKey: "snapshotUpdated")
     }
 
-    static func read() -> (progress: Double, done: Int, total: Int, name: String) {
-        guard let defaults = SharedConstants.sharedDefaults else { return (0, 0, 0, "") }
+    static func read() -> (progress: Double, done: Int, total: Int, name: String,
+                           lastDone: String, status: String) {
+        guard let defaults = SharedConstants.sharedDefaults else {
+            return (0, 0, 0, "", "", "")
+        }
         return (defaults.double(forKey: "snapshotProgress"),
                 defaults.integer(forKey: "snapshotDone"),
                 defaults.integer(forKey: "snapshotTotal"),
-                defaults.string(forKey: "snapshotName") ?? "")
+                defaults.string(forKey: "snapshotName") ?? "",
+                defaults.string(forKey: "snapshotLastDone") ?? "",
+                defaults.string(forKey: "snapshotStatus") ?? "")
     }
 }

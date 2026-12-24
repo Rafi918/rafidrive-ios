@@ -12,5 +12,7 @@ struct UploadActivityAttributes: ActivityAttributes {
         var doneCount: Int
         var totalCount: Int
         var bytesText: String
+        /// Live speed, e.g. "2.4 MB/ث" — empty when idle.
+        var speedText: String = ""
     }
 }

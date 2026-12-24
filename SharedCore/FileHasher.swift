@@ -82,6 +82,46 @@ enum AutoBackupStore {
         set { defaults?.set(newValue, forKey: "autoBackupWifiOnly") }
     }
 
+    /// Auto-backup only while charging (battery-saver pattern).
+    static var chargingOnly: Bool {
+        get { defaults?.bool(forKey: "autoBackupChargingOnly") ?? false }
+        set { defaults?.set(newValue, forKey: "autoBackupChargingOnly") }
+    }
+
+    /// Saver mode: auto-backup only at night (23:00–06:00 local).
+    static var nightOnly: Bool {
+        get { defaults?.bool(forKey: "saverNightOnly") ?? false }
+        set { defaults?.set(newValue, forKey: "saverNightOnly") }
+    }
+
+    /// Saver mode: approximate upload cap in KB/s, 0 = unlimited.
+    /// Enforced by single-chunk pacing in the engine.
+    static var speedLimitKBps: Int {
+        get { defaults?.integer(forKey: "saverSpeedLimitKBps") ?? 0 }
+        set { defaults?.set(newValue, forKey: "saverSpeedLimitKBps") }
+    }
+
+    /// Face ID / Touch ID lock on app entry.
+    static var biometricLock: Bool {
+        get { defaults?.bool(forKey: "biometricLock") ?? false }
+        set { defaults?.set(newValue, forKey: "biometricLock") }
+    }
+
+    /// Travel mode: auto-backup paused entirely (roaming safety);
+    /// manual uploads still work.
+    static var travelMode: Bool {
+        get { defaults?.bool(forKey: "travelMode") ?? false }
+        set { defaults?.set(newValue, forKey: "travelMode") }
+    }
+
+    /// Mirror-backup design toggle: second-account copy is prepared in
+    /// settings but needs the owner's second account to activate —
+    /// never invented. Stored intent only until then.
+    static var mirrorPlanned: Bool {
+        get { defaults?.bool(forKey: "mirrorPlanned") ?? false }
+        set { defaults?.set(newValue, forKey: "mirrorPlanned") }
+    }
+
     /// Assets created after this date are candidates for auto-backup.
     /// nil = never enabled; first enable sets it to "now" so the whole
     /// library is not uploaded by surprise (explicit "backup all" resets it).

@@ -19,6 +19,8 @@ struct UploadEntry: TimelineEntry {
     let done: Int
     let total: Int
     let name: String
+    var lastDone: String = ""
+    var status: String = ""
 }
 
 struct UploadProvider: TimelineProvider {
@@ -41,7 +43,8 @@ struct UploadProvider: TimelineProvider {
     private func currentEntry() -> UploadEntry {
         let snapshot = WidgetSnapshot.read()
         return UploadEntry(date: Date(), progress: snapshot.progress,
-                           done: snapshot.done, total: snapshot.total, name: snapshot.name)
+                           done: snapshot.done, total: snapshot.total, name: snapshot.name,
+                           lastDone: snapshot.lastDone, status: snapshot.status)
     }
 }
 
@@ -97,10 +100,22 @@ struct UploadWidgetView: View {
                      : "\(entry.done)/\(entry.total) ملف")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if !entry.status.isEmpty {
+                    Text(entry.status)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.rafiAccent)
+                }
                 if family == .systemMedium, !entry.name.isEmpty {
                     Text(entry.name)
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                if family == .systemMedium, entry.name.isEmpty, !entry.lastDone.isEmpty {
+                    Label(entry.lastDone, systemImage: "checkmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -132,7 +147,8 @@ struct UploadLiveActivity: Widget {
                     }
                     ProgressView(value: context.state.progress)
                         .tint(Color.rafiAccent)
-                    Text("\(context.state.doneCount)/\(context.state.totalCount) · \(context.state.bytesText)")
+                    Text("\(context.state.doneCount)/\(context.state.totalCount) · \(context.state.bytesText)"
+                         + (context.state.speedText.isEmpty ? "" : " · \(context.state.speedText)"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

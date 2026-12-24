@@ -38,6 +38,14 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>للرفع السريع لخادم RafiDrive على الشبكة المحلية</string>
+	<key>NSCameraUsageDescription</key>
+	<string>لمسح المستندات وتحويلها PDF داخل RafiDrive</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>لقفل RafiDrive والمجلد السري بوجهك أو بصمتك</string>
+	<key>NSContactsUsageDescription</key>
+	<string>لنسخ جهات اتصالك لخزنتك المشفرة عند طلبك</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>لتعليق صوتي على صورك داخل RafiDrive</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>لنسخ الصور والفيديوهات الجديدة لخادم RafiDrive تلقائياً</string>
 	<key>NSSupportsLiveActivities</key>

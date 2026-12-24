@@ -1,5 +1,7 @@
+import PDFKit
 import PhotosUI
 import SwiftUI
+import VisionKit
 import UniformTypeIdentifiers
 import UIKit
 
@@ -40,6 +42,8 @@ struct ContentView: View {
     @EnvironmentObject private var engine: UploadEngine
     @State private var showPhotos = false
     @State private var showFiles = false
+    @State private var showFolder = false
+    @State private var showScanner = false
     @State private var showSettings = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var folder: String = KeychainStore.folder
@@ -118,6 +122,24 @@ struct ContentView: View {
                 case .failure(let error):
                     engine.lastImportError = error.localizedDescription
                 }
+            }
+            .fileImporter(isPresented: $showFolder, allowedContentTypes: [.folder],
+                          allowsMultipleSelection: false) { result in
+                switch result {
+                case .success(let urls):
+                    if let folderURL = urls.first { importFolder(folderURL) }
+                case .failure(let error):
+                    engine.lastImportError = error.localizedDescription
+                }
+            }
+            .sheet(isPresented: $showScanner) {
+                DocumentScannerView { pdfURL in
+                    showScanner = false
+                    if let pdfURL {
+                        importURLs([pdfURL], folderOverride: "مستندات")
+                    }
+                }
+                .ignoresSafeArea()
             }
             .sheet(isPresented: $showSettings) {
                 SettingsView()
@@ -250,6 +272,25 @@ struct ContentView: View {
                 }
                 .secondaryButton()
             }
+            HStack(spacing: 12) {
+                Button {
+                    showFolder = true
+                } label: {
+                    Label("مجلد كامل", systemImage: "folder.badge.plus")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                }
+                .secondaryButton()
+                Button {
+                    showScanner = true
+                } label: {
+                    Label("مسح مستند", systemImage: "doc.viewfinder")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                }
+                .secondaryButton()
+            }
+            .disabled(isImporting)
             .disabled(isImporting)
 
             HStack(spacing: 8) {
@@ -385,12 +426,47 @@ struct ContentView: View {
 
     // MARK: - Import
 
-    private func importURLs(_ urls: [URL]) {
+    private func importURLs(_ urls: [URL], folderOverride: String? = nil) {
         isImporting = true
         Task {
-            await engine.addFiles(urls: urls, folder: folder)
+            await engine.addFiles(urls: urls, folder: folderOverride ?? folder)
             isImporting = false
             addedCount += urls.count
+        }
+    }
+
+    /// Copy a whole folder from Files, keeping its subfolder structure
+    /// as vault albums.
+    private func importFolder(_ folderURL: URL) {
+        isImporting = true
+        Task {
+            let accessing = folderURL.startAccessingSecurityScopedResource()
+            defer { if accessing { folderURL.stopAccessingSecurityScopedResource() } }
+            var groups: [String: [URL]] = [:]
+            let base = folderURL.deletingLastPathComponent().path
+            if let enumerator = FileManager.default.enumerator(
+                at: folderURL,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]) {
+                for case let url as URL in enumerator {
+                    let isFile = (try? url.resourceValues(
+                        forKeys: [.isRegularFileKey]))?.isRegularFile ?? false
+                    guard isFile else { continue }
+                    let relativeDir = url.deletingLastPathComponent().path
+                        .replacingOccurrences(of: base + "/", with: "")
+                    groups[relativeDir, default: []].append(url)
+                }
+            }
+            var total = 0
+            for (dir, urls) in groups {
+                await engine.addFiles(urls: urls, folder: dir)
+                total += urls.count
+            }
+            if total == 0 {
+                engine.lastImportError = "المجلد فارغ"
+            }
+            isImporting = false
+            addedCount += total
         }
     }
 
@@ -490,6 +566,14 @@ struct UploadRow: View {
                     Button(item.state == .failed ? "إعادة المحاولة" : "استئناف",
                            systemImage: "arrow.clockwise") { engine.resume(item.id) }
                 }
+                if item.state == .queued || item.state == .paused || item.state == .failed {
+                    Button("تدوير", systemImage: "rotate.right") {
+                        engine.editImage(item.id, rotate: true)
+                    }
+                    Button("قص مربع", systemImage: "crop") {
+                        engine.editImage(item.id, rotate: false)
+                    }
+                }
                 Button("حذف", systemImage: "trash", role: .destructive) {
                     engine.remove(item.id)
                 }
@@ -508,6 +592,14 @@ struct UploadRow: View {
             if item.state == .paused || item.state == .failed {
                 Button(item.state == .failed ? "إعادة المحاولة" : "استئناف",
                        systemImage: "arrow.clockwise") { engine.resume(item.id) }
+            }
+            if item.state == .queued || item.state == .paused || item.state == .failed {
+                Button("تدوير", systemImage: "rotate.right") {
+                    engine.editImage(item.id, rotate: true)
+                }
+                Button("قص مربع", systemImage: "crop") {
+                    engine.editImage(item.id, rotate: false)
+                }
             }
             Button("حذف", systemImage: "trash", role: .destructive) {
                 engine.remove(item.id)
@@ -535,5 +627,59 @@ struct UploadRow: View {
 
     private var iconColor: Color {
         item.state == .failed ? .red : Color.rafiAccent
+    }
+}
+
+
+/// Document scanner -> one PDF queued for upload (VisionKit).
+struct DocumentScannerView: UIViewControllerRepresentable {
+    var onFinish: (URL?) -> Void
+
+    func makeUIViewController(context: Context) -> VNDocumentCameraViewController {
+        let controller = VNDocumentCameraViewController()
+        controller.delegate = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ controller: VNDocumentCameraViewController,
+                                context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(onFinish: onFinish) }
+
+    final class Coordinator: NSObject, VNDocumentCameraViewControllerDelegate {
+        let onFinish: (URL?) -> Void
+        init(onFinish: @escaping (URL?) -> Void) { self.onFinish = onFinish }
+
+        func documentCameraViewController(
+            _ controller: VNDocumentCameraViewController,
+            didFinishWith scan: VNDocumentCameraScan) {
+            let document = PDFDocument()
+            for index in 0..<scan.pageCount {
+                if let page = PDFPage(image: scan.imageOfPage(at: index)) {
+                    document.insert(page, at: document.pageCount)
+                }
+            }
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyy-MM-dd-HHmm"
+            let name = "مستند-\(formatter.string(from: Date())).pdf"
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent(name)
+            if document.write(to: url) {
+                onFinish(url)
+            } else {
+                onFinish(nil)
+            }
+        }
+
+        func documentCameraViewControllerDidCancel(
+            _ controller: VNDocumentCameraViewController) {
+            onFinish(nil)
+        }
+
+        func documentCameraViewController(
+            _ controller: VNDocumentCameraViewController,
+            didFailWithError error: Error) {
+            onFinish(nil)
+        }
     }
 }

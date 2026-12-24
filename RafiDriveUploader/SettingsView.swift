@@ -1,3 +1,4 @@
+import Contacts
 import SwiftUI
 import UIKit
 
@@ -15,6 +16,13 @@ struct SettingsView: View {
     @State private var isTesting = false
     @State private var savedCount = 0
     @StateObject private var backup = BackupManager.shared
+    @State private var chargingOnly = AutoBackupStore.chargingOnly
+    @State private var nightOnly = AutoBackupStore.nightOnly
+    @State private var speedLimit = AutoBackupStore.speedLimitKBps
+    @State private var biometricLock = AutoBackupStore.biometricLock
+    @State private var travelMode = AutoBackupStore.travelMode
+    @State private var mirrorPlanned = AutoBackupStore.mirrorPlanned
+    @State private var contactsStatus: String?
 
     private var hasStoredToken: Bool { !(KeychainStore.appToken ?? "").isEmpty }
     private var canSave: Bool {
@@ -85,6 +93,13 @@ struct SettingsView: View {
                         Button("رفع كل المكتبة") {
                             Task { await backup.backupAll() }
                         }
+                        Toggle(isOn: $chargingOnly) {
+                            Label("شحن فقط", systemImage: "bolt.fill")
+                        }
+                        .onChange(of: chargingOnly) { _, value in
+                            AutoBackupStore.chargingOnly = value
+                            engine.resumeQueue()
+                        }
                         if !backup.statusText.isEmpty {
                             Text(backup.statusText)
                                 .font(.footnote)
@@ -95,6 +110,73 @@ struct SettingsView: View {
                     Text("النسخ التلقائي")
                 } footer: {
                     Text("الجديد فقط عند التفعيل. المكرر يُتخطى بالبصمة.")
+                }
+
+                Section {
+                    Toggle(isOn: $nightOnly) {
+                        Label("رفع ليلي فقط (١١–٦)", systemImage: "moon.fill")
+                    }
+                    .onChange(of: nightOnly) { _, value in
+                        AutoBackupStore.nightOnly = value
+                        engine.resumeQueue()
+                    }
+                    Picker(selection: $speedLimit) {
+                        Text("بلا حد").tag(0)
+                        Text("٢٥٦ KB/ث").tag(256)
+                        Text("٥١٢ KB/ث").tag(512)
+                        Text("١ MB/ث").tag(1024)
+                        Text("٢ MB/ث").tag(2048)
+                    } label: {
+                        Label("حد السرعة", systemImage: "speedometer")
+                    }
+                    .onChange(of: speedLimit) { _, value in
+                        AutoBackupStore.speedLimitKBps = value
+                    }
+                    Toggle(isOn: $travelMode) {
+                        Label("وضع السفر", systemImage: "airplane")
+                    }
+                    .onChange(of: travelMode) { _, value in
+                        AutoBackupStore.travelMode = value
+                        engine.resumeQueue()
+                    }
+                } header: {
+                    Text("وضع التوفير والسفر")
+                } footer: {
+                    Text("السفر يوقف النسخ التلقائي كلياً. اليدوي يشتغل عادي.")
+                }
+
+                Section {
+                    Toggle(isOn: $biometricLock) {
+                        Label("قفل بالبصمة أو الوجه", systemImage: "faceid")
+                    }
+                    .onChange(of: biometricLock) { _, value in
+                        AutoBackupStore.biometricLock = value
+                    }
+                    Button {
+                        Task { await backupContacts() }
+                    } label: {
+                        Label("نسخ جهات الاتصال", systemImage: "person.crop.circle.badge.plus")
+                    }
+                    if let contactsStatus {
+                        Text(contactsStatus)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("حماية ونسخ")
+                }
+
+                Section {
+                    Toggle(isOn: $mirrorPlanned) {
+                        Label("نسخة مرآة ثانية", systemImage: "doc.on.doc.fill")
+                    }
+                    .onChange(of: mirrorPlanned) { _, value in
+                        AutoBackupStore.mirrorPlanned = value
+                    }
+                } header: {
+                    Text("المرآة")
+                } footer: {
+                    Text("جاهزة بالتصميم. التفعيل يحتاج حساب تيليجرام ثانياً منك — ما نخترع حساباً.")
                 }
 
                 if hasStoredToken {
@@ -122,6 +204,45 @@ struct SettingsView: View {
             .sensoryFeedback(.success, trigger: savedCount)
             .environment(\.layoutDirection, .rightToLeft)
         }
+    }
+
+    /// Export all contacts as one vCard and queue it like any file.
+    private func backupContacts() async {
+        let store = CNContactStore()
+        let granted = await withCheckedContinuation { continuation in
+            store.requestAccess(for: .contacts) { ok, _ in
+                continuation.resume(returning: ok)
+            }
+        }
+        guard granted else {
+            contactsStatus = "لا إذن لجهات الاتصال"
+            return
+        }
+        do {
+            let keys: [CNKeyDescriptor] = [
+                CNContactVCardSerialization.descriptorForRequiredKeys(),
+            ]
+            let request = CNContactFetchRequest(keysToFetch: keys)
+            var contacts: [CNContact] = []
+            try store.enumerateContacts(with: request) { contact, _ in
+                contacts.append(contact)
+            }
+            let data = try CNContactVCardSerialization.data(with: contacts)
+            let name = "جهات-الاتصال-\(Self.dateStamp()).vcf"
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent(name)
+            try data.write(to: url)
+            await engine.addFiles(urls: [url], folder: "جهات الاتصال")
+            contactsStatus = "أُضيفت \(contacts.count) جهة للقائمة"
+        } catch {
+            contactsStatus = error.localizedDescription
+        }
+    }
+
+    private static func dateStamp() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: Date())
     }
 
     private func save() {

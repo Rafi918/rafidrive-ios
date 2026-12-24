@@ -49,6 +49,18 @@ final class UploadEngine: NSObject, ObservableObject {
     private var lastActivityUpdate = Date.distantPast
     private var lastWidgetUpdate = Date.distantPast
     private var finishedThisSession = 0
+    private var finishedAutoThisSession = 0
+    private var lastChunkStartedAt = Date.distantPast
+
+    static var isCharging: Bool {
+        #if !APP_EXTENSION
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let state = UIDevice.current.batteryState
+        return state == .charging || state == .full
+        #else
+        return true   // extension cannot read battery; app gate decides
+        #endif
+    }
 
     private override init() {
         super.init()
@@ -153,6 +165,59 @@ final class UploadEngine: NSObject, ObservableObject {
         processQueue()
     }
 
+    /// Quick edit before upload: rotate 90° or center-crop square.
+    /// Rewrites the inbox file as JPEG and resets hash/upload state so
+    /// dedup and chunking start clean. Only for not-yet-uploading items.
+    func editImage(_ id: UUID, rotate: Bool) {
+        #if !APP_EXTENSION
+        guard let item = items.first(where: { $0.id == id }),
+              item.state == .queued || item.state == .paused
+                || item.state == .failed,
+              let url = item.localURL,
+              let image = UIImage(contentsOfFile: url.path) else { return }
+        let edited: UIImage?
+        if rotate {
+            let size = CGSize(width: image.size.height, height: image.size.width)
+            edited = UIGraphicsImageRenderer(size: size).image { context in
+                context.cgContext.translateBy(x: size.width / 2, y: size.height / 2)
+                context.cgContext.rotate(by: .pi / 2)
+                image.draw(in: CGRect(x: -image.size.width / 2,
+                                      y: -image.size.height / 2,
+                                      width: image.size.width,
+                                      height: image.size.height))
+            }
+        } else {
+            let side = min(image.size.width, image.size.height)
+            let rect = CGRect(x: (image.size.width - side) / 2,
+                              y: (image.size.height - side) / 2,
+                              width: side, height: side)
+            edited = UIGraphicsImageRenderer(size: CGSize(width: side, height: side))
+                .image { _ in
+                    image.draw(at: CGPoint(x: -rect.minX, y: -rect.minY))
+                }
+        }
+        guard let edited, let data = edited.jpegData(compressionQuality: 0.92)
+        else { return }
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            lastImportError = error.localizedDescription
+            return
+        }
+        updateItem(id) {
+            $0.size = Int64(data.count)
+            $0.bytesSent = 0
+            $0.contentHash = nil
+            $0.uploadID = nil
+            $0.completedOffsets = []
+            if !$0.name.lowercased().hasSuffix(".jpg") {
+                $0.name = ($0.name as NSString).deletingPathExtension + ".jpg"
+            }
+        }
+        persist()
+        #endif
+    }
+
     func pauseAll() {
         for item in items where item.state == .queued || item.state == .uploading {
             pause(item.id)
@@ -168,6 +233,7 @@ final class UploadEngine: NSObject, ObservableObject {
     func clearDone() {
         items.removeAll { $0.state == .done || $0.state == .duplicate }
         finishedThisSession = 0
+        finishedAutoThisSession = 0
         persist()
         updateWidgetSnapshot(force: true)
     }
@@ -258,10 +324,15 @@ final class UploadEngine: NSObject, ObservableObject {
         guard activeItemIDs.isEmpty else { return }
         let now = Date()
         let wifiBlocked = AutoBackupStore.wifiOnly && !NetworkMonitor.shared.isOnWiFi
+        let chargingBlocked = AutoBackupStore.chargingOnly && !Self.isCharging
+        let hour = Calendar.current.component(.hour, from: now)
+        let nightBlocked = AutoBackupStore.nightOnly && !(hour >= 23 || hour < 6)
+        let autoBlocked = wifiBlocked || chargingBlocked || nightBlocked
+            || AutoBackupStore.travelMode
         guard let next = items.first(where: {
             $0.state == .queued
                 && (retryAfter[$0.id] ?? .distantPast) <= now
-                && !(wifiBlocked && $0.isAutoBackup == true)
+                && !(autoBlocked && $0.isAutoBackup == true)
         }) else {
             if !hasActiveWork { endLiveActivity() }
             return
@@ -376,7 +447,23 @@ final class UploadEngine: NSObject, ObservableObject {
 
         var pending = pendingChunkOffsets[itemID] ?? []
         let runningChunks = inflight.values.filter { $0.itemID == itemID && $0.kind == .chunk }.count
-        var slots = SharedConstants.maxParallelChunks - runningChunks
+        // Saver speed cap: one chunk at a time, paced so the average
+        // stays near the limit (URLSession has no native throttle).
+        let limitKBps = AutoBackupStore.speedLimitKBps
+        if limitKBps > 0, runningChunks == 0, let first = pending.first {
+            let chunkSeconds = Double(item.chunkLength(at: first))
+                / Double(limitKBps * 1024)
+            let wait = chunkSeconds - Date().timeIntervalSince(lastChunkStartedAt)
+            if wait > 0.5 {
+                Task {
+                    try? await Task.sleep(for: .seconds(wait))
+                    self.scheduleChunks(itemID: itemID, base: base, token: token)
+                }
+                return
+            }
+        }
+        let parallel = limitKBps > 0 ? 1 : SharedConstants.maxParallelChunks
+        var slots = parallel - runningChunks
         while slots > 0, !pending.isEmpty {
             let offset = pending.removeFirst()
             let length = item.chunkLength(at: offset)
@@ -391,6 +478,7 @@ final class UploadEngine: NSObject, ObservableObject {
                                     length: length, chunkFileName: chunkURL.lastPathComponent)
                 task.taskDescription = meta.encoded
                 inflight[task.taskIdentifier] = meta
+                lastChunkStartedAt = Date()
                 task.resume()
                 slots -= 1
             } catch {
@@ -457,6 +545,7 @@ final class UploadEngine: NSObject, ObservableObject {
             UploadedRegistry.record(hash: hash, name: item.name, size: item.size)
         }
         finishedThisSession += 1
+        if item.isAutoBackup == true { finishedAutoThisSession += 1 }
         completionTick += 1
         clearSpeed(itemID)
         persist()
@@ -464,7 +553,12 @@ final class UploadEngine: NSObject, ObservableObject {
         updateLiveActivity(force: true)
         updateWidgetSnapshot(force: true)
         if !hasActiveWork {
-            notifyCompletion(count: finishedThisSession)
+            if finishedAutoThisSession > 0
+                && finishedAutoThisSession == finishedThisSession {
+                notifyAutoBackupDone(count: finishedAutoThisSession)
+            } else {
+                notifyCompletion(count: finishedThisSession)
+            }
             endLiveActivity()
         }
         processQueue()
@@ -605,6 +699,19 @@ final class UploadEngine: NSObject, ObservableObject {
         UNUserNotificationCenter.current().add(request)
     }
 
+    private func notifyAutoBackupDone(count: Int) {
+        let content = UNMutableNotificationContent()
+        content.title = "RafiDrive"
+        content.body = count == 1
+            ? "اكتمل النسخ التلقائي — ملف جديد محفوظ"
+            : "اكتمل النسخ التلقائي — \(count) ملفات جديدة محفوظة"
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: "rafidrive-autobackup-\(UUID().uuidString)",
+            content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
+    }
+
     private func notifyFailure(name: String) {
         let content = UNMutableNotificationContent()
         content.title = "RafiDrive"
@@ -626,7 +733,9 @@ final class UploadEngine: NSObject, ObservableObject {
             currentName: current?.name ?? "",
             doneCount: doneCount,
             totalCount: items.count,
-            bytesText: "\(ByteFormat.string(sent)) / \(ByteFormat.string(total))")
+            bytesText: "\(ByteFormat.string(sent)) / \(ByteFormat.string(total))",
+            speedText: totalSpeed > 1024
+                ? "\(ByteFormat.string(Int64(totalSpeed)))/ث" : "")
     }
 
     // Live Activities are app-only: Activity.request/update/end are not
@@ -672,8 +781,13 @@ final class UploadEngine: NSObject, ObservableObject {
         guard force || Date().timeIntervalSince(lastWidgetUpdate) > 5 else { return }
         lastWidgetUpdate = Date()
         let current = items.first { $0.state == .uploading }
+        let lastDone = items.last { $0.state == .done }?.name ?? ""
+        let status = current != nil ? "دا يرفع"
+            : items.contains { $0.state == .queued } ? "بالانتظار"
+            : failedCount > 0 ? "بيه فاشل" : "جاهز"
         WidgetSnapshot.write(progress: totalProgress, done: doneCount,
-                             total: items.count, currentName: current?.name ?? "")
+                             total: items.count, currentName: current?.name ?? "",
+                             lastDoneName: lastDone, statusText: status)
         WidgetCenter.shared.reloadAllTimelines()
     }
 }
