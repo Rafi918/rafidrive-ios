@@ -1,0 +1,91 @@
+# XcodeGen spec — generate with:  xcodegen generate
+# Requires Xcode 26+ (iOS 26 SDK for Liquid Glass; deployment target stays 17.0).
+name: RafiDriveUploader
+options:
+  bundleIdPrefix: me.devrafi
+  deploymentTarget:
+    iOS: "17.0"
+  developmentLanguage: ar
+  knownRegions: [ar, en, Base]
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    CODE_SIGN_STYLE: Automatic
+    # DEVELOPMENT_TEAM is intentionally unset: pick your free Personal Team
+    # in Xcode (Signing & Capabilities) for all three targets.
+
+targets:
+  RafiDriveUploader:
+    type: application
+    platform: iOS
+    sources:
+      - RafiDriveUploader
+      - SharedCore
+      - SharedEngine
+    info:
+      path: RafiDriveUploader/Info.plist
+    entitlements:
+      path: RafiDriveUploader/RafiDriveUploader.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: me.devrafi.rafidrive
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    dependencies:
+      - target: ShareExtension
+        embed: true
+      - target: WidgetExtension
+        embed: true
+
+  ShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - ShareExtension
+      - SharedCore
+      - SharedEngine
+    info:
+      path: ShareExtension/Info.plist
+    entitlements:
+      path: ShareExtension/ShareExtension.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: me.devrafi.rafidrive.share
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) APP_EXTENSION"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+
+  WidgetExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - WidgetExtension
+      - SharedCore
+    info:
+      path: WidgetExtension/Info.plist
+    entitlements:
+      path: WidgetExtension/WidgetExtension.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: me.devrafi.rafidrive.widget
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) APP_EXTENSION"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+
+schemes:
+  RafiDriveUploader:
+    build:
+      targets:
+        RafiDriveUploader: all
+    run:
+      config: Debug
+    archive:
+      config: Release

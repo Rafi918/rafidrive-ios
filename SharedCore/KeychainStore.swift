@@ -1,0 +1,73 @@
+import Foundation
+import Security
+
+/// Server URL + app token, stored only in Keychain (never in code, never in
+/// UserDefaults). The keychain-access-groups entitlement lists one shared
+/// group first in every target, so the default access group is the shared
+/// one and the Share Extension can read the same credentials.
+enum KeychainStore {
+    private enum Key: String {
+        case serverURL = "serverURL"
+        case appToken = "appToken"
+        case folder = "folder"
+    }
+
+    static var serverURL: String? {
+        get { read(.serverURL) }
+        set { write(.serverURL, newValue) }
+    }
+
+    static var appToken: String? {
+        get { read(.appToken) }
+        set { write(.appToken, newValue) }
+    }
+
+    /// Default destination folder on the server (may be empty).
+    static var folder: String {
+        get { read(.folder) ?? "" }
+        set { write(.folder, newValue) }
+    }
+
+    static var isConfigured: Bool {
+        guard let url = serverURL, !url.isEmpty,
+              let token = appToken, !token.isEmpty else { return false }
+        return true
+    }
+
+    static func clearAll() {
+        for key in [Key.serverURL, .appToken, .folder] { write(key, nil) }
+    }
+
+    // MARK: - Primitives
+
+    private static func baseQuery(_ key: Key) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: SharedConstants.keychainService,
+            kSecAttrAccount as String: key.rawValue,
+        ]
+    }
+
+    private static func read(_ key: Key) -> String? {
+        var query = baseQuery(key)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func write(_ key: Key, _ value: String?) {
+        let query = baseQuery(key)
+        SecItemDelete(query as CFDictionary)
+        guard let value, !value.isEmpty, let data = value.data(using: .utf8) else { return }
+        var attributes = query
+        attributes[kSecValueData as String] = data
+        // AfterFirstUnlock: background uploads must read the token while the
+        // phone is locked (after the first unlock since reboot).
+        // ThisDeviceOnly: credentials never leave this iPhone via backup.
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(attributes as CFDictionary, nil)
+    }
+}

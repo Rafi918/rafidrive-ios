@@ -1,0 +1,113 @@
+import Foundation
+
+enum UploadState: String, Codable {
+    case queued
+    case uploading
+    case paused
+    case failed
+    case done
+    /// Skipped: identical content was already uploaded (dedup hit).
+    case duplicate
+
+    var arabicLabel: String {
+        switch self {
+        case .queued: return "بالانتظار"
+        case .uploading: return "يرفع…"
+        case .paused: return "متوقف"
+        case .failed: return "فشل"
+        case .done: return "تم"
+        case .duplicate: return "موجود مسبقاً"
+        }
+    }
+}
+
+/// One file in the upload queue. Persisted as JSON in the App Group so the
+/// queue survives app termination, reboot and Share Extension hand-off.
+struct UploadItem: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var name: String
+    var folder: String
+    var size: Int64
+    /// File name inside the App Group Inbox (relative, never an absolute path,
+    /// because the container path changes between installs).
+    var inboxFileName: String
+    var state: UploadState = .queued
+    var bytesSent: Int64 = 0
+    /// Server-side upload id for chunked uploads; nil for one-shot / not started.
+    var uploadID: String?
+    var chunkSize: Int64 = SharedConstants.defaultChunkSize
+    /// Offsets of chunks the server has acknowledged (HTTP 2xx).
+    var completedOffsets: [Int64] = []
+    var retryCount: Int = 0
+    /// SHA-256 fingerprint, computed before upload for dedup.
+    var contentHash: String?
+    /// True when enqueued by auto-backup (Wi-Fi-only gate applies).
+    /// Optional so old persisted queues still decode.
+    var isAutoBackup: Bool?
+    var errorMessage: String?
+    var createdAt: Date = Date()
+
+    var isChunked: Bool { size > SharedConstants.oneShotLimit }
+
+    var progress: Double {
+        guard size > 0 else { return state == .done ? 1 : 0 }
+        return min(1, Double(bytesSent) / Double(size))
+    }
+
+    var localURL: URL? {
+        SharedConstants.inboxURL?.appendingPathComponent(inboxFileName)
+    }
+
+    /// All chunk offsets for this file, in order.
+    var allChunkOffsets: [Int64] {
+        guard chunkSize > 0, size > 0 else { return [] }
+        var offsets: [Int64] = []
+        var offset: Int64 = 0
+        while offset < size {
+            offsets.append(offset)
+            offset += chunkSize
+        }
+        return offsets
+    }
+
+    func chunkLength(at offset: Int64) -> Int64 {
+        min(chunkSize, size - offset)
+    }
+
+    /// Bytes covered by acknowledged chunks.
+    var completedBytes: Int64 {
+        completedOffsets.reduce(0) { $0 + chunkLength(at: $1) }
+    }
+}
+
+/// Metadata stamped into `URLSessionTask.taskDescription`. This is how a
+/// relaunched app knows which queue item / chunk a background task belongs
+/// to — taskDescription survives process death, in-memory maps do not.
+struct TaskMeta: Codable {
+    enum Kind: String, Codable { case oneShot, chunk }
+    var itemID: UUID
+    var kind: Kind
+    var offset: Int64
+    var length: Int64
+    /// Temp chunk file name (chunk kind only), deleted after success.
+    var chunkFileName: String?
+
+    var encoded: String? {
+        guard let data = try? JSONEncoder().encode(self) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func decode(_ string: String?) -> TaskMeta? {
+        guard let string, let data = string.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(TaskMeta.self, from: data)
+    }
+}
+
+enum ByteFormat {
+    static func string(_ bytes: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        formatter.allowsNonnumericFormatting = false
+        return formatter.string(fromByteCount: bytes)
+    }
+}

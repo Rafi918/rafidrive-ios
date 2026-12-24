@@ -1,0 +1,423 @@
+import PhotosUI
+import SwiftUI
+import UniformTypeIdentifiers
+import UIKit
+
+/// File-backed transferable for PhotosPicker: large videos are copied to a
+/// temp file by the system instead of being loaded into memory as Data.
+struct PickedFile: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .image) { file in
+            SentTransferredFile(file.url)
+        } importing: { received in
+            try Self.copyToTemp(received.file)
+        }
+        FileRepresentation(contentType: .movie) { file in
+            SentTransferredFile(file.url)
+        } importing: { received in
+            try Self.copyToTemp(received.file)
+        }
+        FileRepresentation(contentType: .data) { file in
+            SentTransferredFile(file.url)
+        } importing: { received in
+            try Self.copyToTemp(received.file)
+        }
+    }
+
+    private static func copyToTemp(_ source: URL) throws -> PickedFile {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let destination = directory.appendingPathComponent(source.lastPathComponent)
+        try FileManager.default.copyItem(at: source, to: destination)
+        return PickedFile(url: destination)
+    }
+}
+
+struct ContentView: View {
+    @EnvironmentObject private var engine: UploadEngine
+    @State private var showPhotos = false
+    @State private var showFiles = false
+    @State private var showSettings = false
+    @State private var photoItems: [PhotosPickerItem] = []
+    @State private var folder: String = KeychainStore.folder
+    @State private var isImporting = false
+    @State private var addedCount = 0
+    @State private var searchText = ""
+    @State private var sortOption: SortOption = .newest
+
+    enum SortOption: String, CaseIterable {
+        case newest = "الأحدث"
+        case oldest = "الأقدم"
+        case largest = "الأكبر"
+        case name = "الاسم"
+        case state = "الحالة"
+    }
+
+    private var visibleItems: [UploadItem] {
+        var result = engine.items
+        if !searchText.isEmpty {
+            result = result.filter {
+                $0.name.localizedCaseInsensitiveContains(searchText)
+            }
+        }
+        switch sortOption {
+        case .newest: result.sort { $0.createdAt > $1.createdAt }
+        case .oldest: result.sort { $0.createdAt < $1.createdAt }
+        case .largest: result.sort { $0.size > $1.size }
+        case .name: result.sort { $0.name < $1.name }
+        case .state: result.sort { $0.state.rawValue < $1.state.rawValue }
+        }
+        return result
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                background
+                ScrollView {
+                    VStack(spacing: 16) {
+                        header
+                        pickCard
+                        if !engine.items.isEmpty {
+                            totalCard
+                            queueList
+                        } else {
+                            emptyState
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 32)
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape.fill")
+                    }
+                    .accessibilityLabel("الإعدادات")
+                }
+            }
+            .photosPicker(isPresented: $showPhotos, selection: $photoItems,
+                          maxSelectionCount: 0,
+                          matching: .any(of: [.images, .videos, .livePhotos]))
+            .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item],
+                          allowsMultipleSelection: true) { result in
+                if case .success(let urls) = result {
+                    importURLs(urls)
+                }
+            }
+            .sheet(isPresented: $showSettings) {
+                SettingsView()
+                    .environmentObject(engine)
+            }
+            .onChange(of: photoItems) { _, items in
+                guard !items.isEmpty else { return }
+                importPhotos(items)
+                photoItems = []
+            }
+            .onAppear {
+                BackupManager.shared.startIfEnabled()
+                if !KeychainStore.isConfigured { showSettings = true }
+                Task { await engine.refreshConnection() }
+            }
+            .sensoryFeedback(.success, trigger: addedCount)
+        }
+    }
+
+    // MARK: - Sections
+
+    private var background: some View {
+        LinearGradient(
+            colors: [Color.rafiAccent.opacity(0.18), Color(.systemBackground)],
+            startPoint: .top, endPoint: .center)
+            .ignoresSafeArea()
+    }
+
+    private var header: some View {
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("RafiDrive")
+                    .font(.largeTitle.bold())
+                Text("رفع للخادم مباشرة")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                Task { await engine.refreshConnection() }
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(engine.connection == .unknown ? Color.orange : Color.green)
+                        .frame(width: 8, height: 8)
+                    Text(engine.connection.arabicLabel)
+                        .font(.footnote.weight(.semibold))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+            }
+            .secondaryButton()
+            .accessibilityLabel("حالة الاتصال: \(engine.connection.arabicLabel)")
+        }
+        .padding(.top, 8)
+    }
+
+    private var pickCard: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "arrow.up.circle.fill")
+                .font(.system(size: 44))
+                .foregroundStyle(Color.rafiAccent)
+                .symbolEffect(.bounce, value: addedCount)
+
+            HStack(spacing: 12) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    showPhotos = true
+                } label: {
+                    Label("صور", systemImage: "photo.on.rectangle.angled")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .primaryButton()
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    showFiles = true
+                } label: {
+                    Label("ملفات", systemImage: "folder.fill")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .secondaryButton()
+            }
+            .disabled(isImporting)
+
+            HStack(spacing: 8) {
+                Image(systemName: "folder")
+                    .foregroundStyle(.secondary)
+                TextField("المجلد (اختياري)", text: $folder)
+                    .textFieldStyle(.plain)
+                    .autocorrectionDisabled()
+                    .onChange(of: folder) { _, value in KeychainStore.folder = value }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 14))
+
+            if isImporting {
+                ProgressView("يجهّز الملفات…")
+                    .font(.footnote)
+            }
+        }
+        .padding(20)
+        .glassCard()
+    }
+
+    private var totalCard: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text("الإجمالي")
+                    .font(.headline)
+                Spacer()
+                Text("\(engine.doneCount)/\(engine.items.count)")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                if engine.doneCount > 0 {
+                    Button("مسح المكتمل") { engine.clearDone() }
+                        .font(.footnote)
+                }
+            }
+            ProgressView(value: engine.totalProgress)
+                .tint(Color.rafiAccent)
+                .animation(.spring(duration: 0.5), value: engine.totalProgress)
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("بحث", text: $searchText)
+                        .autocorrectionDisabled()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(.quaternary.opacity(0.5),
+                            in: RoundedRectangle(cornerRadius: 10))
+                Menu {
+                    ForEach(SortOption.allCases, id: \.self) { option in
+                        Button {
+                            sortOption = option
+                        } label: {
+                            if option == sortOption {
+                                Label(option.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(option.rawValue)
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                }
+                .accessibilityLabel("فرز")
+                Button {
+                    engine.pauseAll()
+                } label: {
+                    Image(systemName: "pause.fill")
+                }
+                .accessibilityLabel("إيقاف الكل")
+                Button {
+                    engine.resumeAll()
+                } label: {
+                    Image(systemName: "play.fill")
+                }
+                .accessibilityLabel("استئناف الكل")
+            }
+            .font(.subheadline)
+        }
+        .padding(16)
+        .glassCard(cornerRadius: 20)
+    }
+
+    private var queueList: some View {
+        VStack(spacing: 10) {
+            ForEach(visibleItems) { item in
+                UploadRow(item: item)
+                    .environmentObject(engine)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(duration: 0.45, bounce: 0.25), value: visibleItems.map(\.id))
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "tray")
+                .font(.system(size: 36))
+                .foregroundStyle(.tertiary)
+            Text("لا ملفات بعد")
+                .font(.headline)
+                .foregroundStyle(.secondary)
+            Text("اختر صوراً أو ملفات، أو شاركها من المعرض")
+                .font(.footnote)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.top, 40)
+    }
+
+    // MARK: - Import
+
+    private func importURLs(_ urls: [URL]) {
+        isImporting = true
+        Task {
+            await engine.addFiles(urls: urls, folder: folder)
+            isImporting = false
+            addedCount += urls.count
+        }
+    }
+
+    private func importPhotos(_ items: [PhotosPickerItem]) {
+        isImporting = true
+        Task {
+            var urls: [URL] = []
+            for item in items {
+                if let picked = try? await item.loadTransferable(type: PickedFile.self) {
+                    urls.append(picked.url)
+                }
+            }
+            await engine.addFiles(urls: urls, folder: folder)
+            isImporting = false
+            addedCount += urls.count
+        }
+    }
+}
+
+struct UploadRow: View {
+    @EnvironmentObject private var engine: UploadEngine
+    let item: UploadItem
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: iconName)
+                .font(.title2)
+                .foregroundStyle(iconColor)
+                .frame(width: 36)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                HStack(spacing: 6) {
+                    Text(item.state.arabicLabel)
+                    Text("·")
+                    Text("\(ByteFormat.string(item.bytesSent)) / \(ByteFormat.string(item.size))")
+                        .monospacedDigit()
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                if item.state == .uploading || item.state == .queued {
+                    ProgressView(value: item.progress)
+                        .tint(Color.rafiAccent)
+                        .animation(.spring(duration: 0.4), value: item.progress)
+                }
+                if let error = item.errorMessage, item.state == .failed {
+                    Text(error)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer()
+
+            if item.state == .done || item.state == .duplicate {
+                Image(systemName: item.state == .done
+                      ? "checkmark.circle.fill" : "doc.on.doc.fill")
+                    .foregroundStyle(item.state == .done ? Color.green : Color.secondary)
+                    .font(.title3)
+            } else {
+                Text("\(Int(item.progress * 100))٪")
+                    .font(.footnote.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
+            }
+
+            Menu {
+                if item.state == .uploading || item.state == .queued {
+                    Button("إيقاف مؤقت", systemImage: "pause.fill") { engine.pause(item.id) }
+                }
+                if item.state == .paused || item.state == .failed {
+                    Button("استئناف", systemImage: "play.fill") { engine.resume(item.id) }
+                }
+                Button("حذف", systemImage: "trash", role: .destructive) {
+                    engine.remove(item.id)
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityLabel("خيارات \(item.name)")
+        }
+        .padding(14)
+        .glassCard(cornerRadius: 20)
+    }
+
+    private var iconName: String {
+        switch URL(fileURLWithPath: item.name).pathExtension.lowercased() {
+        case "jpg", "jpeg", "png", "heic", "heif", "gif", "webp": return "photo.fill"
+        case "mov", "mp4", "m4v", "avi", "mkv": return "video.fill"
+        case "mp3", "m4a", "wav", "aac": return "music.note"
+        case "zip", "rar", "7z", "tar", "gz": return "archivebox.fill"
+        case "pdf": return "doc.richtext.fill"
+        default: return "doc.fill"
+        }
+    }
+
+    private var iconColor: Color {
+        item.state == .failed ? .red : Color.rafiAccent
+    }
+}
