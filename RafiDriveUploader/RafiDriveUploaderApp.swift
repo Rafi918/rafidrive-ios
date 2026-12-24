@@ -25,6 +25,10 @@ struct RafiDriveUploaderApp: App {
                             .tabItem {
                                 Label("المعرض", systemImage: "photo.on.rectangle.angled")
                             }
+                        MapView()
+                            .tabItem {
+                                Label("الخريطة", systemImage: "map.fill")
+                            }
                         TrashView()
                             .tabItem {
                                 Label("المهملات", systemImage: "trash.fill")

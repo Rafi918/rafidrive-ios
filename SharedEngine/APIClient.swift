@@ -254,9 +254,13 @@ enum APIClient {
         let h: Int?
         let duration: Double?
         let thumb: Bool
+        /// GPS from EXIF, extracted server-side at upload. Optional:
+        /// absent on old servers and on files with no location.
+        let lat: Double?
+        let lon: Double?
         enum CodingKeys: String, CodingKey {
             case id, path, name, folder, size, verified, kind, w, h
-            case duration, thumb
+            case duration, thumb, lat, lon
             case createdAt = "created_at"
         }
         var isPhoto: Bool { kind == "photo" }
@@ -285,6 +289,17 @@ enum APIClient {
         guard let decoded = try? JSONDecoder().decode(FilesResponse.self, from: data)
         else { throw APIError.badResponse }
         return (decoded.files, decoded.folders ?? [])
+    }
+
+    /// Only files that carry GPS coordinates, for the map tab.
+    static func fetchMapFiles(base: String, token: String)
+        async throws -> [RemoteFile] {
+        guard let url = URL(string: "\(normalizedBase(base))/api/app/map")
+        else { throw APIError.badResponse }
+        let data = try await getData(url: url, token: token)
+        guard let decoded = try? JSONDecoder().decode(FilesResponse.self, from: data)
+        else { throw APIError.badResponse }
+        return decoded.files.filter { $0.lat != nil && $0.lon != nil }
     }
 
     static func fetchTrash(base: String, token: String) async throws -> [RemoteFile] {
