@@ -45,10 +45,17 @@ workflows:
             cp -R "$APP" build/Payload/
             (cd build && zip -qry RafiDrive-unsigned.ipa Payload)
             test -s build/RafiDrive-unsigned.ipa
-            cp build/RafiDrive-unsigned.ipa "$BITRISE_DEPLOY_DIR/RafiDrive-unsigned.ipa"
+            # deploy-to-bitrise-io parses raw .ipa artifacts and demands an
+            # embedded.mobileprovision; this IPA is unsigned on purpose
+            # (signed later by RafiSign), so ship it inside a plain .zip
+            # which Bitrise does not parse.
+            rm -f build/RafiDrive-unsigned.zip
+            (cd build && zip -q RafiDrive-unsigned.zip RafiDrive-unsigned.ipa)
+            test -s build/RafiDrive-unsigned.zip
+            cp build/RafiDrive-unsigned.zip "$BITRISE_DEPLOY_DIR/RafiDrive-unsigned.zip"
             echo "=== deploy dir ==="
             ls -lh "$BITRISE_DEPLOY_DIR"
-            test -s "$BITRISE_DEPLOY_DIR/RafiDrive-unsigned.ipa"
+            test -s "$BITRISE_DEPLOY_DIR/RafiDrive-unsigned.zip"
     - deploy-to-bitrise-io@2:
         inputs:
         - is_enable_public_page: "false"
