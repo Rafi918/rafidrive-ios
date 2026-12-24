@@ -32,6 +32,7 @@ final class ShareModel: ObservableObject {
     @Published var isLoading = true
     @Published var isStarting = false
     @Published var folder: String = KeychainStore.folder
+    @Published var importError: String?
     var extensionContext: NSExtensionContext?
 
     var totalSize: Int64 { items.reduce(0) { $0 + $1.size } }
@@ -42,8 +43,11 @@ final class ShareModel: ObservableObject {
         guard let inputItems = context?.inputItems as? [NSExtensionItem] else { return }
         let providers = inputItems.flatMap { $0.attachments ?? [] }
         for provider in providers {
-            if let item = await importProvider(provider) {
+            let result = await importProvider(provider)
+            if let item = result.item {
                 items.append(item)
+            } else if let message = result.error {
+                importError = message
             }
         }
     }
@@ -52,20 +56,27 @@ final class ShareModel: ObservableObject {
     /// loadFileRepresentation is only valid inside its completion handler,
     /// so the copy happens there (streaming, flat memory — extension
     /// memory limit is tight).
-    private func importProvider(_ provider: NSItemProvider) async -> UploadItem? {
+    private func importProvider(_ provider: NSItemProvider) async
+        -> (item: UploadItem?, error: String?) {
         let typeIdentifier = provider.registeredTypeIdentifiers.first { identifier in
             guard let type = UTType(identifier) else { return false }
             return type.conforms(to: .item) || type.conforms(to: .data)
         } ?? UTType.item.identifier
 
         return await withCheckedContinuation { continuation in
-            provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, _ in
+            provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, error in
                 guard let url else {
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: (nil, error?.localizedDescription
+                        ?? "تعذّر قراءة الملف المشارك."))
                     return
                 }
-                let item = try? QueueStore.importFile(from: url, folder: KeychainStore.folder)
-                continuation.resume(returning: item)
+                do {
+                    let item = try QueueStore.importFile(from: url,
+                                                         folder: KeychainStore.folder)
+                    continuation.resume(returning: (item, nil))
+                } catch {
+                    continuation.resume(returning: (nil, error.localizedDescription))
+                }
             }
         }
     }
@@ -136,6 +147,12 @@ struct ShareView: View {
             } else if model.items.isEmpty {
                 Text("لا ملفات صالحة")
                     .font(.headline)
+                if let importError = model.importError {
+                    Text(importError)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                }
             } else {
                 Text("\(model.items.count) ملف · \(ByteFormat.string(model.totalSize))")
                     .font(.headline)

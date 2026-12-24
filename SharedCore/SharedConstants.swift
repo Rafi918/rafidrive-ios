@@ -24,23 +24,40 @@ enum SharedConstants {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
     }
 
+    /// True only when the App Group entitlement survived signing.
+    /// Re-signing (e.g. free-signing tools) can strip it, making
+    /// containerURL nil — the app must still work from its own sandbox.
+    static var hasAppGroup: Bool { groupContainerURL != nil }
+
+    /// Where queue/inbox/chunks live: the shared App Group container when
+    /// available (app + Share Extension + widget see the same files),
+    /// otherwise this process's own Documents folder. Never nil, so an
+    /// import can never silently vanish just because the group is gone.
+    static var storageBaseURL: URL {
+        if let group = groupContainerURL { return group }
+        let documents = FileManager.default.urls(for: .documentDirectory,
+                                                 in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let base = documents.appendingPathComponent("RafiDriveStorage", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        return base
+    }
+
     /// Inbox inside the App Group: every file to upload is copied here first,
     /// so the app, the Share Extension and background tasks all see it.
     static var inboxURL: URL? {
-        guard let base = groupContainerURL else { return nil }
-        let url = base.appendingPathComponent("Inbox", isDirectory: true)
+        let url = storageBaseURL.appendingPathComponent("Inbox", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }
 
     static var chunkTmpURL: URL? {
-        guard let base = groupContainerURL else { return nil }
-        let url = base.appendingPathComponent("Chunks", isDirectory: true)
+        let url = storageBaseURL.appendingPathComponent("Chunks", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }
 
     static var sharedDefaults: UserDefaults? {
-        UserDefaults(suiteName: appGroupID)
+        hasAppGroup ? UserDefaults(suiteName: appGroupID) : .standard
     }
 }

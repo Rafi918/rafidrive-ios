@@ -5,7 +5,7 @@ import Foundation
 /// same moment.
 enum QueueStore {
     private static var fileURL: URL? {
-        SharedConstants.groupContainerURL?.appendingPathComponent("queue.json")
+        SharedConstants.storageBaseURL.appendingPathComponent("queue.json")
     }
 
     static func load() -> [UploadItem] {
@@ -33,7 +33,7 @@ enum QueueStore {
     static func importFile(from sourceURL: URL, folder: String,
                            suggestedName: String? = nil) throws -> UploadItem {
         guard let inbox = SharedConstants.inboxURL else {
-            throw ImportError.noAppGroup
+            throw ImportError.noStorage
         }
         let originalName = suggestedName ?? sourceURL.lastPathComponent
         let safeName = originalName.isEmpty ? "file" : originalName
@@ -51,9 +51,9 @@ enum QueueStore {
     }
 
     enum ImportError: LocalizedError {
-        case noAppGroup
+        case noStorage
         var errorDescription: String? {
-            "تعذّر الوصول لمجلد المشاركة. تحقق من توقيع App Groups."
+            "تعذّر الوصول لمجلد التخزين داخل التطبيق."
         }
     }
 }

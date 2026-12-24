@@ -108,8 +108,11 @@ struct ContentView: View {
                           matching: .any(of: [.images, .videos, .livePhotos]))
             .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item],
                           allowsMultipleSelection: true) { result in
-                if case .success(let urls) = result {
+                switch result {
+                case .success(let urls):
                     importURLs(urls)
+                case .failure(let error):
+                    engine.lastImportError = error.localizedDescription
                 }
             }
             .sheet(isPresented: $showSettings) {
@@ -127,6 +130,14 @@ struct ContentView: View {
                 Task { await engine.refreshConnection() }
             }
             .sensoryFeedback(.success, trigger: addedCount)
+            .alert("تعذّرت الإضافة", isPresented: Binding(
+                get: { engine.lastImportError != nil },
+                set: { if !$0 { engine.lastImportError = nil } }
+            )) {
+                Button("حسناً", role: .cancel) { engine.lastImportError = nil }
+            } message: {
+                Text(engine.lastImportError ?? "")
+            }
         }
     }
 
@@ -323,10 +334,20 @@ struct ContentView: View {
         isImporting = true
         Task {
             var urls: [URL] = []
+            var failures = 0
             for item in items {
-                if let picked = try? await item.loadTransferable(type: PickedFile.self) {
-                    urls.append(picked.url)
+                do {
+                    if let picked = try await item.loadTransferable(type: PickedFile.self) {
+                        urls.append(picked.url)
+                    } else {
+                        failures += 1
+                    }
+                } catch {
+                    failures += 1
                 }
+            }
+            if failures > 0 {
+                engine.lastImportError = "تعذّر تجهيز \(failures) عنصر من المعرض."
             }
             await engine.addFiles(urls: urls, folder: folder)
             isImporting = false

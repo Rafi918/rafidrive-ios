@@ -22,6 +22,8 @@ final class UploadEngine: NSObject, ObservableObject {
 
     @Published private(set) var items: [UploadItem] = []
     @Published private(set) var connection: ConnectionKind = .unknown
+    /// Last import failure, shown to the user instead of failing silently.
+    @Published var lastImportError: String?
 
     /// Set by the app delegate in handleEventsForBackgroundURLSession.
     var backgroundCompletionHandler: (() -> Void)?
@@ -47,7 +49,11 @@ final class UploadEngine: NSObject, ObservableObject {
             withIdentifier: SharedConstants.backgroundSessionID)
         config.isDiscretionary = false            // start now, don't wait for "ideal" conditions
         config.sessionSendsLaunchEvents = true    // relaunch app to deliver completion events
-        config.sharedContainerIdentifier = SharedConstants.appGroupID
+        // Only claim the shared container when the entitlement is really
+        // there; a stripped App Group must not break the session.
+        if SharedConstants.hasAppGroup {
+            config.sharedContainerIdentifier = SharedConstants.appGroupID
+        }
         config.allowsCellularAccess = true
         config.waitsForConnectivity = true
         config.httpMaximumConnectionsPerHost = SharedConstants.maxParallelChunks
@@ -81,13 +87,20 @@ final class UploadEngine: NSObject, ObservableObject {
     /// Copy files into the shared inbox (off the main thread) and enqueue.
     func addFiles(urls: [URL], folder: String) async {
         var imported: [UploadItem] = []
+        var failures: [String] = []
         for url in urls {
             let importTask = Task.detached(priority: .userInitiated) {
                 try QueueStore.importFile(from: url, folder: folder)
             }
-            if let item = try? await importTask.value {
-                imported.append(item)
+            do {
+                imported.append(try await importTask.value)
+            } catch {
+                failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
             }
+        }
+        if !failures.isEmpty {
+            lastImportError = "تعذّر إضافة \(failures.count) ملف:\n"
+                + failures.joined(separator: "\n")
         }
         enqueue(imported)
     }

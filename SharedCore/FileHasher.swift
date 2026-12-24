@@ -29,7 +29,7 @@ enum UploadedRegistry {
     private static let maxEntries = 20_000
 
     private static var fileURL: URL? {
-        SharedConstants.groupContainerURL?.appendingPathComponent("uploaded-hashes.json")
+        SharedConstants.storageBaseURL.appendingPathComponent("uploaded-hashes.json")
     }
 
     static func contains(hash: String) -> Bool {
