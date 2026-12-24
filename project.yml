@@ -1,18 +1,26 @@
 # XcodeGen spec — generate with:  xcodegen generate
 # Requires Xcode 26+ (iOS 26 SDK for Liquid Glass; deployment target stays 17.0).
+# NOTE: Info.plist / .entitlements are hand-written files referenced via
+# INFOPLIST_FILE / CODE_SIGN_ENTITLEMENTS below. Do NOT use XcodeGen's
+# `info:` / `entitlements:` keys here: with only a `path:` (no `properties:`)
+# XcodeGen regenerates those files on every generate, wiping the
+# hand-written keys (NSExtension, BGTaskSchedulerPermittedIdentifiers,
+# app groups, keychain groups).
 name: RafiDriveUploader
 options:
   bundleIdPrefix: me.devrafi
   deploymentTarget:
     iOS: "17.0"
   developmentLanguage: ar
-  knownRegions: [ar, en, Base]
   xcodeVersion: "16.0"
   generateEmptyDirectories: true
 
 settings:
   base:
-    SWIFT_VERSION: "5.9"
+    # Language mode, not compiler version: Xcode only accepts
+    # 4.0 / 4.2 / 5.0 / 6.0 here ("5.9" fails the build outright).
+    # 5.0 (not 6.0): the code relies on Swift 5 concurrency leniency.
+    SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
     MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: "1"
@@ -30,12 +38,11 @@ targets:
       - RafiDriveUploader
       - SharedCore
       - SharedEngine
-    info:
-      path: RafiDriveUploader/Info.plist
-    entitlements:
-      path: RafiDriveUploader/RafiDriveUploader.entitlements
     settings:
       base:
+        INFOPLIST_FILE: RafiDriveUploader/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        CODE_SIGN_ENTITLEMENTS: RafiDriveUploader/RafiDriveUploader.entitlements
         PRODUCT_BUNDLE_IDENTIFIER: me.devrafi.rafidrive
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
@@ -52,12 +59,11 @@ targets:
       - ShareExtension
       - SharedCore
       - SharedEngine
-    info:
-      path: ShareExtension/Info.plist
-    entitlements:
-      path: ShareExtension/ShareExtension.entitlements
     settings:
       base:
+        INFOPLIST_FILE: ShareExtension/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        CODE_SIGN_ENTITLEMENTS: ShareExtension/ShareExtension.entitlements
         PRODUCT_BUNDLE_IDENTIFIER: me.devrafi.rafidrive.share
         APPLICATION_EXTENSION_API_ONLY: "YES"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) APP_EXTENSION"
@@ -69,12 +75,11 @@ targets:
     sources:
       - WidgetExtension
       - SharedCore
-    info:
-      path: WidgetExtension/Info.plist
-    entitlements:
-      path: WidgetExtension/WidgetExtension.entitlements
     settings:
       base:
+        INFOPLIST_FILE: WidgetExtension/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        CODE_SIGN_ENTITLEMENTS: WidgetExtension/WidgetExtension.entitlements
         PRODUCT_BUNDLE_IDENTIFIER: me.devrafi.rafidrive.widget
         APPLICATION_EXTENSION_API_ONLY: "YES"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) APP_EXTENSION"

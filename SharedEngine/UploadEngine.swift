@@ -1,4 +1,5 @@
 import ActivityKit
+import Combine
 import Foundation
 import UserNotifications
 import WidgetKit
@@ -33,7 +34,9 @@ final class UploadEngine: NSObject, ObservableObject {
     private var pendingChunkOffsets: [UUID: [Int64]] = [:]
     private var retryAfter: [UUID: Date] = [:]
     private var baseCache: (base: String, kind: ConnectionKind, date: Date)?
+    #if !APP_EXTENSION
     private var liveActivity: Activity<UploadActivityAttributes>?
+    #endif
     private var lastActivityUpdate = Date.distantPast
     private var lastWidgetUpdate = Date.distantPast
     private var finishedThisSession = 0
@@ -555,35 +558,43 @@ final class UploadEngine: NSObject, ObservableObject {
             bytesText: "\(ByteFormat.string(sent)) / \(ByteFormat.string(total))")
     }
 
+    // Live Activities are app-only: Activity.request/update/end are not
+    // available to app extensions (APPLICATION_EXTENSION_API_ONLY), and the
+    // Share Extension must not try to start one anyway. The widget snapshot
+    // below still updates from the extension.
     private func startLiveActivityIfNeeded() {
+        #if !APP_EXTENSION
         guard liveActivity == nil,
               ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        #if !APP_EXTENSION
         // ActivityKit requires the app to be in the foreground to start an
         // activity (push-started activities need a paid APNs setup).
         guard UIApplication.shared.applicationState == .active else { return }
-        #endif
         let attributes = UploadActivityAttributes()
         let content = ActivityContent(state: activityState(), staleDate: nil)
         liveActivity = try? Activity.request(attributes: attributes, content: content,
                                              pushType: nil)
+        #endif
     }
 
     private func updateLiveActivity(force: Bool = false) {
+        #if !APP_EXTENSION
         guard let activity = liveActivity else { return }
         guard force || Date().timeIntervalSince(lastActivityUpdate) > 1 else { return }
         lastActivityUpdate = Date()
         let content = ActivityContent(state: activityState(), staleDate: nil)
         Task { await activity.update(content) }
+        #endif
     }
 
     private func endLiveActivity() {
+        #if !APP_EXTENSION
         guard let activity = liveActivity else { return }
         liveActivity = nil
         let content = ActivityContent(state: activityState(), staleDate: nil)
         Task {
             await activity.end(content, dismissalPolicy: .after(Date().addingTimeInterval(4)))
         }
+        #endif
     }
 
     private func updateWidgetSnapshot(force: Bool = false) {
