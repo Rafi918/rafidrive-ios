@@ -24,6 +24,13 @@ final class UploadEngine: NSObject, ObservableObject {
     @Published private(set) var connection: ConnectionKind = .unknown
     /// Last import failure, shown to the user instead of failing silently.
     @Published var lastImportError: String?
+    /// Live upload speed per item (bytes/sec, smoothed) for speed + ETA.
+    @Published private(set) var speeds: [UUID: Double] = [:]
+    /// Vault usage from /api/app/stats; nil until the server answers.
+    @Published private(set) var serverStats: APIClient.ServerStats?
+    /// Bumps on every completion so the UI can haptic/animate.
+    @Published private(set) var completionTick = 0
+    private var speedSamples: [UUID: (bytes: Int64, date: Date)] = [:]
 
     /// Set by the app delegate in handleEventsForBackgroundURLSession.
     var backgroundCompletionHandler: (() -> Void)?
@@ -121,6 +128,7 @@ final class UploadEngine: NSObject, ObservableObject {
         cancelTasks(for: id)
         updateItem(id) { $0.state = .paused; $0.errorMessage = nil }
         activeItemIDs.remove(id)
+        clearSpeed(id)
         persist()
         processQueue()
     }
@@ -197,7 +205,51 @@ final class UploadEngine: NSObject, ObservableObject {
         guard KeychainStore.isConfigured else { connection = .unknown; return }
         if let resolved = try? await resolveBase() {
             connection = resolved.kind
+            if let token = KeychainStore.appToken {
+                if let stats = await APIClient.appStats(base: resolved.base, token: token) {
+                    serverStats = stats
+                }
+            }
         }
+    }
+
+    var failedCount: Int { items.filter { $0.state == .failed }.count }
+
+    /// Manual retry for everything that failed (Nextcloud pattern).
+    func retryFailed() {
+        for item in items where item.state == .failed { resume(item.id) }
+    }
+
+    /// Seconds left for an item at its current smoothed speed.
+    func eta(for item: UploadItem) -> TimeInterval? {
+        guard item.state == .uploading,
+              let speed = speeds[item.id], speed > 1024 else { return nil }
+        return Double(max(0, item.size - item.bytesSent)) / speed
+    }
+
+    var totalSpeed: Double { speeds.values.reduce(0, +) }
+
+    /// EMA speed from bytesSent deltas; resets when an item stalls/restarts.
+    private func sampleSpeed(itemID: UUID) {
+        guard let item = items.first(where: { $0.id == itemID }) else { return }
+        let now = Date()
+        guard let last = speedSamples[itemID] else {
+            speedSamples[itemID] = (item.bytesSent, now)
+            return
+        }
+        let dt = now.timeIntervalSince(last.date)
+        guard dt >= 0.4 else { return }  // keep the older anchor
+        speedSamples[itemID] = (item.bytesSent, now)
+        let delta = item.bytesSent - last.bytes
+        guard delta >= 0 else { speeds[itemID] = nil; return }
+        let instant = Double(delta) / dt
+        let previous = speeds[itemID] ?? instant
+        speeds[itemID] = previous * 0.6 + instant * 0.4
+    }
+
+    private func clearSpeed(_ itemID: UUID) {
+        speeds[itemID] = nil
+        speedSamples[itemID] = nil
     }
 
     // MARK: - Queue processing
@@ -385,6 +437,7 @@ final class UploadEngine: NSObject, ObservableObject {
         }
         deleteLocalFiles(for: item)
         activeItemIDs.remove(itemID)
+        clearSpeed(itemID)
         persist()
         updateLiveActivity(force: true)
         updateWidgetSnapshot(force: true)
@@ -404,7 +457,10 @@ final class UploadEngine: NSObject, ObservableObject {
             UploadedRegistry.record(hash: hash, name: item.name, size: item.size)
         }
         finishedThisSession += 1
+        completionTick += 1
+        clearSpeed(itemID)
         persist()
+        Task { await refreshConnection() }  // stats card stays honest
         updateLiveActivity(force: true)
         updateWidgetSnapshot(force: true)
         if !hasActiveWork {
@@ -440,6 +496,7 @@ final class UploadEngine: NSObject, ObservableObject {
                 processQueue()
             }
         } else {
+            clearSpeed(itemID)
             updateItem(itemID) { $0.state = .failed; $0.errorMessage = message }
             persist()
             notifyFailure(name: item.name)
@@ -639,6 +696,7 @@ extension UploadEngine: URLSessionTaskDelegate, URLSessionDataDelegate {
                 let base = item.isChunked ? item.completedBytes : 0
                 item.bytesSent = min(item.size, base + inflightTotal)
             }
+            self.sampleSpeed(itemID: meta.itemID)
             self.updateLiveActivity()
             self.updateWidgetSnapshot()
         }

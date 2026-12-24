@@ -80,6 +80,9 @@ struct ContentView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         header
+                        if let stats = engine.serverStats {
+                            statsCard(stats)
+                        }
                         pickCard
                         if !engine.items.isEmpty {
                             totalCard
@@ -91,6 +94,7 @@ struct ContentView: View {
                     .padding(.horizontal, 20)
                     .padding(.bottom, 32)
                 }
+                .refreshable { await engine.refreshConnection() }
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -130,6 +134,7 @@ struct ContentView: View {
                 Task { await engine.refreshConnection() }
             }
             .sensoryFeedback(.success, trigger: addedCount)
+            .sensoryFeedback(.success, trigger: engine.completionTick)
             .alert("تعذّرت الإضافة", isPresented: Binding(
                 get: { engine.lastImportError != nil },
                 set: { if !$0 { engine.lastImportError = nil } }
@@ -177,6 +182,44 @@ struct ContentView: View {
             .accessibilityLabel("حالة الاتصال: \(engine.connection.arabicLabel)")
         }
         .padding(.top, 8)
+    }
+
+    /// Vault usage from the server: files, used space, unlimited marker.
+    private func statsCard(_ stats: APIClient.ServerStats) -> some View {
+        HStack(spacing: 14) {
+            statCell(value: "\(stats.files)", label: "ملف", icon: "tray.full.fill")
+            Divider().frame(height: 34)
+            statCell(value: ByteFormat.string(stats.bytes), label: "مستخدم",
+                     icon: "internaldrive.fill")
+            Divider().frame(height: 34)
+            statCell(value: "∞", label: "بلا حدود", icon: "infinity")
+            if let photo = stats.photo, let video = stats.video {
+                Divider().frame(height: 34)
+                statCell(value: "\(photo) · \(video)", label: "صور · فيديو",
+                         icon: "photo.on.rectangle.angled")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .glassCard(cornerRadius: 20)
+        .transition(.move(edge: .top).combined(with: .opacity))
+    }
+
+    private func statCell(value: String, label: String, icon: String) -> some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.caption)
+                    .foregroundStyle(Color.rafiAccent)
+                Text(value)
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .lineLimit(1)
+            }
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private var pickCard: some View {
@@ -244,6 +287,17 @@ struct ContentView: View {
                         .font(.footnote)
                 }
             }
+            if engine.totalSpeed > 1024 {
+                HStack(spacing: 6) {
+                    Image(systemName: "speedometer")
+                    Text("\(ByteFormat.string(Int64(engine.totalSpeed)))/ث")
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.rafiAccent)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
             ProgressView(value: engine.totalProgress)
                 .tint(Color.rafiAccent)
                 .animation(.spring(duration: 0.5), value: engine.totalProgress)
@@ -286,6 +340,16 @@ struct ContentView: View {
                     Image(systemName: "play.fill")
                 }
                 .accessibilityLabel("استئناف الكل")
+                if engine.failedCount > 0 {
+                    Button {
+                        engine.retryFailed()
+                    } label: {
+                        Label("إعادة الفاشل (\(engine.failedCount))",
+                              systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.red)
+                }
             }
             .font(.subheadline)
         }
@@ -362,10 +426,7 @@ struct UploadRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: iconName)
-                .font(.title2)
-                .foregroundStyle(iconColor)
-                .frame(width: 36)
+            ThumbnailView(item: item)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.name)
@@ -380,6 +441,19 @@ struct UploadRow: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                if item.state == .uploading, let speed = engine.speeds[item.id],
+                   speed > 1024 {
+                    HStack(spacing: 6) {
+                        Text("\(ByteFormat.string(Int64(speed)))/ث")
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                        if let eta = engine.eta(for: item) {
+                            Text("· باقي \(Self.etaText(eta))")
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.rafiAccent)
+                }
                 if item.state == .uploading || item.state == .queued {
                     ProgressView(value: item.progress)
                         .tint(Color.rafiAccent)
@@ -400,6 +474,7 @@ struct UploadRow: View {
                       ? "checkmark.circle.fill" : "doc.on.doc.fill")
                     .foregroundStyle(item.state == .done ? Color.green : Color.secondary)
                     .font(.title3)
+                    .symbolEffect(.bounce, value: item.state)
             } else {
                 Text("\(Int(item.progress * 100))٪")
                     .font(.footnote.monospacedDigit().weight(.semibold))
@@ -412,7 +487,8 @@ struct UploadRow: View {
                     Button("إيقاف مؤقت", systemImage: "pause.fill") { engine.pause(item.id) }
                 }
                 if item.state == .paused || item.state == .failed {
-                    Button("استئناف", systemImage: "play.fill") { engine.resume(item.id) }
+                    Button(item.state == .failed ? "إعادة المحاولة" : "استئناف",
+                           systemImage: "arrow.clockwise") { engine.resume(item.id) }
                 }
                 Button("حذف", systemImage: "trash", role: .destructive) {
                     engine.remove(item.id)
@@ -425,6 +501,25 @@ struct UploadRow: View {
         }
         .padding(14)
         .glassCard(cornerRadius: 20)
+        .contextMenu {
+            if item.state == .uploading || item.state == .queued {
+                Button("إيقاف مؤقت", systemImage: "pause.fill") { engine.pause(item.id) }
+            }
+            if item.state == .paused || item.state == .failed {
+                Button(item.state == .failed ? "إعادة المحاولة" : "استئناف",
+                       systemImage: "arrow.clockwise") { engine.resume(item.id) }
+            }
+            Button("حذف", systemImage: "trash", role: .destructive) {
+                engine.remove(item.id)
+            }
+        }
+    }
+
+    private static func etaText(_ seconds: TimeInterval) -> String {
+        let total = Int(seconds.rounded())
+        if total < 60 { return "\(total) ثانية" }
+        if total < 3600 { return "\(total / 60) دقيقة" }
+        return "\(total / 3600) ساعة \((total % 3600) / 60) دقيقة"
     }
 
     private var iconName: String {

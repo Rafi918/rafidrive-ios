@@ -166,6 +166,28 @@ enum APIClient {
         return decoded.exists
     }
 
+    /// Vault usage for the home stats card (Immich/Google Photos pattern).
+    /// Any failure returns nil and the card simply stays hidden.
+    struct ServerStats: Decodable {
+        let files: Int
+        let bytes: Int64
+        let photo: Int?
+        let video: Int?
+        let file: Int?
+        let telegram: Bool?
+    }
+
+    static func appStats(base: String, token: String) async -> ServerStats? {
+        guard let url = URL(string: "\(normalizedBase(base))/api/app/stats") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue(token, forHTTPHeaderField: "X-App-Token")
+        guard let (data, response) = try? await controlSession.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200
+        else { return nil }
+        return try? JSONDecoder().decode(ServerStats.self, from: data)
+    }
+
     // MARK: - Data-plane requests (executed by the background session)
 
     static func oneShotRequest(base: String, token: String, item: UploadItem) -> URLRequest? {
