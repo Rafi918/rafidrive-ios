@@ -1,0 +1,54 @@
+format_version: "13"
+default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
+project_type: ios
+
+workflows:
+  primary:
+    description: Build unsigned IPA (XcodeGen + xcodebuild archive, no signing)
+    steps:
+    - git-clone@8: {}
+    - script@1:
+        title: Generate icon + Xcode project
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            xcodebuild -version
+            command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+            python3 -m pip install --quiet pillow || python3 -m pip install --quiet --break-system-packages pillow
+            python3 scripts/generate_icon.py
+            xcodegen generate --spec project.yml
+            ls -d *.xcodeproj
+    - script@1:
+        title: Archive unsigned + package IPA
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -uo pipefail
+            PROJECT="$(ls -d *.xcodeproj | head -n 1)"
+            SCHEME="$(xcodebuild -list -json -project "$PROJECT" | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d.get("project",{}).get("schemes",[]); print(s[0] if s else "")')"
+            echo "Project=$PROJECT Scheme=$SCHEME"
+            mkdir -p build "$BITRISE_DEPLOY_DIR"
+            xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -archivePath build/RafiDrive.xcarchive -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" 2>&1 | tee build/xcodebuild.log
+            STATUS=${PIPESTATUS[0]}
+            grep -E "error:|BUILD FAILED|ARCHIVE SUCCEEDED" build/xcodebuild.log | head -50 || true
+            cp build/xcodebuild.log "$BITRISE_DEPLOY_DIR/xcodebuild.log" || true
+            if [ "$STATUS" -ne 0 ]; then exit "$STATUS"; fi
+            APP="$(find build/RafiDrive.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -n 1)"
+            test -n "$APP"
+            rm -rf build/Payload && mkdir -p build/Payload
+            cp -R "$APP" build/Payload/
+            (cd build && zip -qry RafiDrive-unsigned.ipa Payload)
+            cp build/RafiDrive-unsigned.ipa "$BITRISE_DEPLOY_DIR/"
+            ls -lh "$BITRISE_DEPLOY_DIR"
+    - deploy-to-bitrise-io@2:
+        inputs:
+        - deploy_path: "$BITRISE_DEPLOY_DIR"
+        - is_enable_public_page: "false"
+        - notify_email_list: ""
+        - notify_user_groups: none
+
+meta:
+  bitrise.io:
+    stack: osx-xcode-latest-stable
+    machine_type_id: g2.mac.medium
