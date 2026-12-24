@@ -75,7 +75,7 @@ final class ShareModel: ObservableObject {
                                                          folder: KeychainStore.folder)
                     continuation.resume(returning: (item, nil))
                 } catch {
-                    continuation.resume(returning: (nil, error.localizedDescription))
+                    continuation.resume(returning: (nil, APIClient.friendly(error)))
                 }
             }
         }

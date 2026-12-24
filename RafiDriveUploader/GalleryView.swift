@@ -332,7 +332,7 @@ struct GalleryView: View {
             ContentTags.shared.classify(files: result.files.filter { $0.isPhoto },
                                         base: resolved.base, token: token)
         } catch {
-            errorText = error.localizedDescription
+            errorText = APIClient.friendly(error)
         }
     }
 
@@ -345,7 +345,7 @@ struct GalleryView: View {
                 base: base, token: token, folder: album, hours: hours)
             shareURL = URL(string: APIClient.normalizedBase(base) + path).map(ShareURLItem.init)
         } catch {
-            errorText = error.localizedDescription
+            errorText = APIClient.friendly(error)
         }
     }
 
@@ -353,9 +353,15 @@ struct GalleryView: View {
         guard let token = KeychainStore.appToken else { return }
         busy = true
         defer { busy = false }
+        var failures = 0
         for id in checked {
-            try? await APIClient.deleteOrRestore(
-                base: base, token: token, id: id, restore: false)
+            do {
+                try await APIClient.deleteOrRestore(
+                    base: base, token: token, id: id, restore: false)
+            } catch { failures += 1 }
+        }
+        if failures > 0 {
+            errorText = "ما انحذف \(failures) ملف، حاول ثانية"
         }
         checked = []
         selecting = false
@@ -367,11 +373,15 @@ struct GalleryView: View {
         busy = true
         defer { busy = false }
         var urls: [URL] = []
+        var failures = 0
         for file in files where checked.contains(file.id) {
-            if let url = try? await APIClient.downloadFile(
-                base: base, token: token, file: file) {
-                urls.append(url)
-            }
+            do {
+                urls.append(try await APIClient.downloadFile(
+                    base: base, token: token, file: file))
+            } catch { failures += 1 }
+        }
+        if failures > 0 {
+            errorText = "ما نزّل \(failures) ملف، حاول ثانية"
         }
         if let first = urls.first {
             shareURL = ShareURLItem(url: first)
@@ -475,6 +485,8 @@ struct GalleryDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
     @State private var player: AVPlayer?
+    @State private var loadingContent = true
+    @State private var playerFailed = false
     @State private var busy = false
     @State private var shareItems: [Any]?
     @State private var errorText: String?
@@ -557,7 +569,20 @@ struct GalleryDetailView: View {
     @ViewBuilder
     private var content: some View {
         if file.isVideo {
-            if let player {
+            if playerFailed {
+                VStack(spacing: 12) {
+                    Image(systemName: "play.slash")
+                        .font(.system(size: 40))
+                        .foregroundStyle(.secondary)
+                    Text("ما اشتغل الفيديو")
+                        .foregroundStyle(.secondary)
+                    Button("حاول ثانية") {
+                        playerFailed = false
+                        Task { await loadContent() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else if let player {
                 VideoPlayer(player: player)
             } else {
                 ProgressView().tint(.white)
@@ -566,6 +591,8 @@ struct GalleryDetailView: View {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFit()
+        } else if loadingContent {
+            ProgressView().tint(.white)
         } else {
             VStack(spacing: 12) {
                 Image(systemName: file.isPhoto ? "photo" : "doc")
@@ -585,19 +612,49 @@ struct GalleryDetailView: View {
     }
 
     private func loadContent() async {
-        guard let token = KeychainStore.appToken else { return }
+        guard let token = KeychainStore.appToken else {
+            loadingContent = false
+            errorText = "أدخل الرابط والتوكن من الإعدادات أولاً"
+            return
+        }
+        loadingContent = true
+        defer { loadingContent = false }
         if file.isVideo, let url = APIClient.fileURL(base: base, id: file.id,
                                                      what: "content") {
+            // Token header on every AVPlayer request (HEAD included —
+            // the server answers HEAD now instead of 501).
             let asset = AVURLAsset(url: url, options: [
                 "AVURLAssetHTTPHeaderFieldsKey": ["X-App-Token": token],
             ])
-            player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+            let item = AVPlayerItem(asset: asset)
+            player = AVPlayer(playerItem: item)
             player?.play()
+            // Surface failure instead of a silent black screen.
+            for _ in 0..<40 {
+                if item.status == .failed {
+                    playerFailed = true
+                    errorText = "ما اشتغل الفيديو، حاول ثانية"
+                    return
+                }
+                if item.status == .readyToPlay { return }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            if item.status != .readyToPlay {
+                playerFailed = true
+                errorText = "الفيديو دا ياخذ وقت، حاول ثانية"
+            }
         } else if file.isPhoto {
-            // Full content for photos; thumb is the fallback.
+            // Thumb first (instant), then the full photo replaces it.
+            // Full content can take a while cold (decrypt on Kali), so
+            // the user must see something immediately, never a blank.
+            if image == nil,
+               let data = await APIClient.thumbData(base: base, token: token,
+                                                    id: file.id) {
+                image = UIImage(data: data)
+            }
             if let url = APIClient.fileURL(base: base, id: file.id, what: "content") {
                 var request = URLRequest(url: url)
-                request.timeoutInterval = 60
+                request.timeoutInterval = 120
                 request.setValue(token, forHTTPHeaderField: "X-App-Token")
                 if let (data, response) = try? await URLSession.shared.data(for: request),
                    (response as? HTTPURLResponse)?.statusCode == 200,
@@ -606,8 +663,8 @@ struct GalleryDetailView: View {
                     return
                 }
             }
-            if let data = await APIClient.thumbData(base: base, token: token, id: file.id) {
-                image = UIImage(data: data)
+            if image == nil {
+                errorText = "ما ظهرت الصورة، حاول ثانية"
             }
         }
     }
@@ -620,7 +677,7 @@ struct GalleryDetailView: View {
             let url = try await APIClient.downloadFile(base: base, token: token, file: file)
             shareItems = [url]
         } catch {
-            errorText = error.localizedDescription
+            errorText = APIClient.friendly(error)
         }
     }
 
@@ -635,7 +692,7 @@ struct GalleryDetailView: View {
                 shareItems = [url]
             }
         } catch {
-            errorText = error.localizedDescription
+            errorText = APIClient.friendly(error)
         }
     }
 
@@ -653,7 +710,7 @@ struct GalleryDetailView: View {
             controller.printingItem = url
             controller.present(animated: true, completionHandler: nil)
         } catch {
-            errorText = error.localizedDescription
+            errorText = APIClient.friendly(error)
         }
     }
 
@@ -693,7 +750,7 @@ struct GalleryDetailView: View {
             recorder?.record()
             recording = true
         } catch {
-            errorText = error.localizedDescription
+            errorText = APIClient.friendly(error)
         }
     }
 
@@ -701,10 +758,14 @@ struct GalleryDetailView: View {
         guard let token = KeychainStore.appToken else { return }
         busy = true
         defer { busy = false }
-        try? await APIClient.deleteOrRestore(
-            base: base, token: token, id: file.id, restore: false)
-        onChanged()
-        dismiss()
+        do {
+            try await APIClient.deleteOrRestore(
+                base: base, token: token, id: file.id, restore: false)
+            onChanged()
+            dismiss()
+        } catch {
+            errorText = APIClient.friendly(error)
+        }
     }
 }
 
@@ -783,7 +844,7 @@ struct TrashView: View {
             files = try await APIClient.fetchTrash(base: resolved.base, token: token)
             errorText = nil
         } catch {
-            errorText = error.localizedDescription
+            errorText = APIClient.friendly(error)
         }
     }
 
@@ -791,8 +852,12 @@ struct TrashView: View {
         guard let token = KeychainStore.appToken else { return }
         busy = true
         defer { busy = false }
-        try? await APIClient.deleteOrRestore(
-            base: base, token: token, id: file.id, restore: true)
+        do {
+            try await APIClient.deleteOrRestore(
+                base: base, token: token, id: file.id, restore: true)
+        } catch {
+            errorText = APIClient.friendly(error)
+        }
         await load()
     }
 }

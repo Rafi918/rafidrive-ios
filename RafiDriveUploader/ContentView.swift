@@ -120,7 +120,7 @@ struct ContentView: View {
                 case .success(let urls):
                     importURLs(urls)
                 case .failure(let error):
-                    engine.lastImportError = error.localizedDescription
+                    engine.lastImportError = APIClient.friendly(error)
                 }
             }
             .fileImporter(isPresented: $showFolder, allowedContentTypes: [.folder],
@@ -129,7 +129,7 @@ struct ContentView: View {
                 case .success(let urls):
                     if let folderURL = urls.first { importFolder(folderURL) }
                 case .failure(let error):
-                    engine.lastImportError = error.localizedDescription
+                    engine.lastImportError = APIClient.friendly(error)
                 }
             }
             .sheet(isPresented: $showScanner) {

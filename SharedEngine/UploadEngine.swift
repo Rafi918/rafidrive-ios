@@ -114,7 +114,7 @@ final class UploadEngine: NSObject, ObservableObject {
             do {
                 imported.append(try await importTask.value)
             } catch {
-                failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                failures.append("\(url.lastPathComponent): \(APIClient.friendly(error))")
             }
         }
         if !failures.isEmpty {
@@ -201,7 +201,7 @@ final class UploadEngine: NSObject, ObservableObject {
         do {
             try data.write(to: url, options: .atomic)
         } catch {
-            lastImportError = error.localizedDescription
+            lastImportError = APIClient.friendly(error)
             return
         }
         updateItem(id) {
@@ -240,6 +240,9 @@ final class UploadEngine: NSObject, ObservableObject {
 
     /// Called on launch, on foreground, and from the BGAppRefreshTask.
     func resumeQueue() {
+        // Retry timers (Task.sleep) die with the process; after a
+        // relaunch nothing may stay blocked behind a stale retryAfter.
+        retryAfter = retryAfter.filter { $0.value > Date() }
         mergePersistedQueue()
         // Re-attach to background tasks first (they may have been created
         // by the Share Extension, or survived this process's death), then
@@ -321,7 +324,13 @@ final class UploadEngine: NSObject, ObservableObject {
     // MARK: - Queue processing
 
     private func processQueue() {
-        guard activeItemIDs.isEmpty else { return }
+        // Start every queued item NOW, in parallel. A background
+        // URLSession only continues tasks that already exist when the
+        // user leaves the app — starting one file at a time meant the
+        // rest of the queue waited until the app was reopened.
+        // Concurrency on the wire is capped by
+        // httpMaximumConnectionsPerHost; extra tasks simply wait in
+        // the background daemon, which is exactly what we want.
         let now = Date()
         let wifiBlocked = AutoBackupStore.wifiOnly && !NetworkMonitor.shared.isOnWiFi
         let chargingBlocked = AutoBackupStore.chargingOnly && !Self.isCharging
@@ -329,19 +338,25 @@ final class UploadEngine: NSObject, ObservableObject {
         let nightBlocked = AutoBackupStore.nightOnly && !(hour >= 23 || hour < 6)
         let autoBlocked = wifiBlocked || chargingBlocked || nightBlocked
             || AutoBackupStore.travelMode
-        guard let next = items.first(where: {
+        let ready = items.filter {
             $0.state == .queued
+                && !activeItemIDs.contains($0.id)
                 && (retryAfter[$0.id] ?? .distantPast) <= now
                 && !(autoBlocked && $0.isAutoBackup == true)
-        }) else {
+        }
+        guard !ready.isEmpty else {
             if !hasActiveWork { endLiveActivity() }
             return
         }
-        activeItemIDs.insert(next.id)
-        updateItem(next.id) { $0.state = .uploading; $0.errorMessage = nil }
+        for next in ready {
+            activeItemIDs.insert(next.id)
+            updateItem(next.id) { $0.state = .uploading; $0.errorMessage = nil }
+        }
         persist()
         startLiveActivityIfNeeded()
-        Task { await startUpload(itemID: next.id) }
+        for next in ready {
+            Task { await startUpload(itemID: next.id) }
+        }
     }
 
     private func startUpload(itemID: UUID) async {
@@ -389,9 +404,9 @@ final class UploadEngine: NSObject, ObservableObject {
                 try startOneShot(item: item, base: resolved.base, token: token)
             }
         } catch let error as APIError {
-            fail(itemID, message: error.localizedDescription, retryable: error.isRetryable)
+            fail(itemID, message: APIClient.friendly(error), retryable: error.isRetryable)
         } catch {
-            fail(itemID, message: error.localizedDescription, retryable: true)
+            fail(itemID, message: APIClient.friendly(error), retryable: true)
         }
     }
 
@@ -462,8 +477,10 @@ final class UploadEngine: NSObject, ObservableObject {
                 return
             }
         }
-        let parallel = limitKBps > 0 ? 1 : SharedConstants.maxParallelChunks
-        var slots = parallel - runningChunks
+        // No speed cap: create every remaining chunk task now so the
+        // background daemon owns the whole file after the user leaves.
+        // With a cap, keep the old one-at-a-time pacing.
+        var slots = limitKBps > 0 ? 1 - runningChunks : Int.max
         while slots > 0, !pending.isEmpty {
             let offset = pending.removeFirst()
             let length = item.chunkLength(at: offset)
@@ -484,7 +501,7 @@ final class UploadEngine: NSObject, ObservableObject {
             } catch {
                 pending.insert(offset, at: 0)
                 pendingChunkOffsets[itemID] = pending
-                fail(itemID, message: error.localizedDescription, retryable: true)
+                fail(itemID, message: APIClient.friendly(error), retryable: true)
                 return
             }
         }
@@ -508,9 +525,9 @@ final class UploadEngine: NSObject, ObservableObject {
             if case .http(let code, _) = error, code == 404 {
                 updateItem(itemID) { $0.uploadID = nil; $0.completedOffsets = [] }
             }
-            fail(itemID, message: error.localizedDescription, retryable: error.isRetryable)
+            fail(itemID, message: APIClient.friendly(error), retryable: error.isRetryable)
         } catch {
-            fail(itemID, message: error.localizedDescription, retryable: true)
+            fail(itemID, message: APIClient.friendly(error), retryable: true)
         }
     }
 
@@ -858,10 +875,19 @@ extension UploadEngine: URLSessionTaskDelegate, URLSessionDataDelegate {
                     }
                     self.persist()
                     self.updateLiveActivity()
-                    if let token = KeychainStore.appToken,
+                    // All chunk tasks were created upfront; only the
+                    // speed-capped path leaves pending offsets behind.
+                    if !(self.pendingChunkOffsets[meta.itemID]?.isEmpty ?? true),
+                       let token = KeychainStore.appToken,
                        let resolved = try? await self.resolveBase() {
                         self.scheduleChunks(itemID: meta.itemID,
                                             base: resolved.base, token: token)
+                    } else if self.pendingChunkOffsets[meta.itemID]?.isEmpty ?? false,
+                              !self.inflight.values.contains(where: { $0.itemID == meta.itemID }),
+                              let token = KeychainStore.appToken,
+                              let resolved = try? await self.resolveBase() {
+                        await self.finishChunked(itemID: meta.itemID,
+                                                 base: resolved.base, token: token)
                     }
                 }
                 return

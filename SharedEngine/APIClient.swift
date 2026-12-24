@@ -18,11 +18,20 @@ enum APIError: LocalizedError {
     case badResponse
 
     var errorDescription: String? {
+        // Short Arabic only — the raw server body (HTML included)
+        // must never reach the screen.
         switch self {
         case .notConfigured: return "أدخل الرابط والتوكن أولاً"
-        case .http(let code, let body):
-            if code == 401 || code == 403 { return "التوكن مرفوض (\(code))" }
-            return body.isEmpty ? "خطأ من الخادم (\(code))" : "خطأ من الخادم (\(code)): \(body)"
+        case .http(let code, _):
+            switch code {
+            case 401, 403: return "التوكن مرفوض، تأكد منه بالإعدادات"
+            case 404: return "غير موجود على الخادم"
+            case 409: return "تعارض على الخادم، حدّث وحاول ثانية"
+            case 413: return "الملف أكبر من الحد المسموح"
+            case 429: return "الخادم مشغول، حاول بعد شوية"
+            case 500...599: return "الخادم ما رد صح، حاول بعد شوية"
+            default: return "صار خطأ بالاتصال بالخادم"
+            }
         case .badResponse: return "رد غير مفهوم من الخادم"
         }
     }
@@ -385,5 +394,25 @@ enum APIClient {
             let body = String(data: data.prefix(300), encoding: .utf8) ?? ""
             throw APIError.http(http.statusCode, body)
         }
+    }
+
+    /// Any error -> one short Arabic line for the UI. URLError and
+    /// APIError are mapped; anything else becomes a generic line so
+    /// raw HTML / English internals never reach the screen.
+    static func friendly(_ error: Error) -> String {
+        if let api = error as? APIError { return api.localizedDescription }
+        if let url = error as? URLError {
+            switch url.code {
+            case .notConnectedToInternet, .networkConnectionLost,
+                 .dataNotAllowed:
+                return "لا يوجد اتصال بالإنترنت"
+            case .timedOut: return "انتهت مهلة الاتصال، حاول ثانية"
+            case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                return "ما وصلنا للخادم، تأكد أن الكالي شغال"
+            case .cancelled: return "أُلغيت العملية"
+            default: return "صار خطأ بالاتصال"
+            }
+        }
+        return "صار خطأ، حاول ثانية"
     }
 }

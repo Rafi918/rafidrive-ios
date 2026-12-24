@@ -235,7 +235,7 @@ struct SettingsView: View {
             await engine.addFiles(urls: [url], folder: "جهات الاتصال")
             contactsStatus = "أُضيفت \(contacts.count) جهة للقائمة"
         } catch {
-            contactsStatus = error.localizedDescription
+            contactsStatus = APIClient.friendly(error)
         }
     }
 
