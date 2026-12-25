@@ -171,10 +171,7 @@ struct ContentView: View {
     // MARK: - Sections
 
     private var background: some View {
-        LinearGradient(
-            colors: [Color.rafiAccent.opacity(0.18), Color(.systemBackground)],
-            startPoint: .top, endPoint: .center)
-            .ignoresSafeArea()
+        AuroraBackground()
     }
 
     private var header: some View {
@@ -182,6 +179,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("RafiDrive")
                     .font(.largeTitle.bold())
+                    .foregroundStyle(LinearGradient.rafiGradient)
                 Text("رفع للخادم مباشرة")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -192,7 +190,7 @@ struct ContentView: View {
             } label: {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(engine.connection == .unknown ? Color.orange : Color.green)
+                        .fill(engine.connection == .unknown ? Color.orange : Color.rafiCyan)
                         .frame(width: 8, height: 8)
                     Text(engine.connection.arabicLabel)
                         .font(.footnote.weight(.semibold))
@@ -206,49 +204,61 @@ struct ContentView: View {
         .padding(.top, 8)
     }
 
-    /// Vault usage from the server: files, used space, unlimited marker.
+    /// Vault usage from the server, 2x2 so every value gets half
+    /// the card width: the old 4-across row clipped "297.4 MB" to
+    /// "297…" and showed infinity twice (value + icon). Used space
+    /// uses the compact form ("297MB") and carries the single ∞;
+    /// photos/videos are separate cells, not a cramped "24·1".
     private func statsCard(_ stats: APIClient.ServerStats) -> some View {
-        HStack(spacing: 14) {
-            statCell(value: "\(stats.files)", label: "ملف", icon: "tray.full.fill")
-            Divider().frame(height: 34)
-            statCell(value: ByteFormat.string(stats.bytes), label: "مستخدم",
-                     icon: "internaldrive.fill")
-            Divider().frame(height: 34)
-            statCell(value: "∞", label: "بلا حدود", icon: "infinity")
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
+                            GridItem(.flexible(), spacing: 14)],
+                  spacing: 12) {
+            statCell(value: "\(stats.files)", label: "ملف",
+                     icon: "tray.full.fill", tint: .rafiPink)
+            statCell(value: ByteFormat.compact(stats.bytes),
+                     label: "مستخدم · ∞",
+                     icon: "internaldrive.fill", tint: .rafiViolet)
             if let photo = stats.photo, let video = stats.video {
-                Divider().frame(height: 34)
-                statCell(value: "\(photo) · \(video)", label: "صور · فيديو",
-                         icon: "photo.on.rectangle.angled")
+                statCell(value: "\(photo)", label: "صور",
+                         icon: "photo.fill", tint: .rafiCyan)
+                statCell(value: "\(video)", label: "فيديو",
+                         icon: "video.fill", tint: .rafiPink)
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 14)
         .glassCard(cornerRadius: 20)
         .transition(.move(edge: .top).combined(with: .opacity))
     }
 
-    private func statCell(value: String, label: String, icon: String) -> some View {
+    private func statCell(value: String, label: String, icon: String,
+                          tint: Color) -> some View {
         VStack(spacing: 2) {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Image(systemName: icon)
                     .font(.caption)
-                    .foregroundStyle(Color.rafiAccent)
+                    .foregroundStyle(tint)
                 Text(value)
-                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .font(.headline.weight(.bold).monospacedDigit())
                     .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .allowsTightening(true)
             }
             Text(label)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
     }
 
     private var pickCard: some View {
         VStack(spacing: 14) {
             Image(systemName: "arrow.up.circle.fill")
                 .font(.system(size: 44))
-                .foregroundStyle(Color.rafiAccent)
+                .foregroundStyle(LinearGradient.rafiGradient)
                 .symbolEffect(.bounce, value: addedCount)
 
             HStack(spacing: 12) {
@@ -533,6 +543,14 @@ struct UploadRow: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                // Why it is waiting (gate/backoff/preparing) — a bare
+                // «بالانتظار» at 0% reads as a hang.
+                if let reason = engine.waitReasons[item.id] {
+                    Text(reason)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                }
                 if item.state == .uploading, let speed = engine.speeds[item.id],
                    speed > 1024 {
                     HStack(spacing: 6) {
@@ -551,10 +569,12 @@ struct UploadRow: View {
                         .tint(Color.rafiAccent)
                         .animation(.spring(duration: 0.4), value: item.progress)
                 }
-                if let error = item.errorMessage, item.state == .failed {
+                if let error = item.errorMessage,
+                   item.state == .failed || item.state == .queued {
                     Text(error)
                         .font(.caption2)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(item.state == .failed
+                                         ? Color.red : Color.orange)
                         .lineLimit(2)
                 }
             }
@@ -564,7 +584,7 @@ struct UploadRow: View {
             if item.state == .done || item.state == .duplicate {
                 Image(systemName: item.state == .done
                       ? "checkmark.circle.fill" : "doc.on.doc.fill")
-                    .foregroundStyle(item.state == .done ? Color.green : Color.secondary)
+                    .foregroundStyle(item.state == .done ? Color.rafiCyan : Color.secondary)
                     .font(.title3)
                     .symbolEffect(.bounce, value: item.state)
             } else {
@@ -575,6 +595,11 @@ struct UploadRow: View {
             }
 
             Menu {
+                if item.state == .queued {
+                    Button("ارفع الآن", systemImage: "play.fill") {
+                        engine.uploadNow(item.id)
+                    }
+                }
                 if item.state == .uploading || item.state == .queued {
                     Button("إيقاف مؤقت", systemImage: "pause.fill") { engine.pause(item.id) }
                 }
@@ -602,6 +627,11 @@ struct UploadRow: View {
         .padding(14)
         .glassCard(cornerRadius: 20)
         .contextMenu {
+            if item.state == .queued {
+                Button("ارفع الآن", systemImage: "play.fill") {
+                    engine.uploadNow(item.id)
+                }
+            }
             if item.state == .uploading || item.state == .queued {
                 Button("إيقاف مؤقت", systemImage: "pause.fill") { engine.pause(item.id) }
             }

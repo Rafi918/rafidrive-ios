@@ -151,7 +151,7 @@ struct ShareView: View {
         VStack(spacing: 18) {
             Image(systemName: "arrow.up.circle.fill")
                 .font(.system(size: 48))
-                .foregroundStyle(Color.rafiAccent)
+                .foregroundStyle(LinearGradient.rafiGradient)
 
             if model.isLoading {
                 ProgressView("يجهّز الملفات…")
@@ -204,6 +204,7 @@ struct ShareView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.systemBackground))
+        .background(AuroraBackground())
+        .tint(Color.rafiViolet)
     }
 }

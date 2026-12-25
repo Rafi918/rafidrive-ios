@@ -104,10 +104,7 @@ struct GalleryView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                LinearGradient(
-                    colors: [Color.rafiAccent.opacity(0.18), Color(.systemBackground)],
-                    startPoint: .top, endPoint: .center)
-                    .ignoresSafeArea()
+                AuroraBackground()
                 ScrollView {
                     VStack(spacing: 14) {
                         filterChips
@@ -267,8 +264,13 @@ struct GalleryView: View {
             .font(.subheadline.weight(.semibold))
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
-            .background(filter == value ? Color.rafiAccent : Color(.secondarySystemFill),
-                        in: Capsule())
+            .background {
+                if filter == value {
+                    Capsule().fill(LinearGradient.rafiGradient)
+                } else {
+                    Capsule().fill(Color(.secondarySystemFill))
+                }
+            }
             .foregroundStyle(filter == value ? Color.white : Color.primary)
     }
 
@@ -295,8 +297,13 @@ struct GalleryView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
         }
-        .background(album == value ? Color.rafiClay : Color(.secondarySystemFill),
-                    in: Capsule())
+        .background {
+            if album == value {
+                Capsule().fill(LinearGradient.rafiGradientShort)
+            } else {
+                Capsule().fill(Color(.secondarySystemFill))
+            }
+        }
         .foregroundStyle(album == value ? Color.white : Color.primary)
     }
 
@@ -517,7 +524,7 @@ struct GalleryCell: View {
             if selecting {
                 Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
-                    .foregroundStyle(checked ? Color.rafiAccent : Color.white)
+                    .foregroundStyle(checked ? Color.rafiViolet : Color.white)
                     .shadow(radius: 3)
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
                            alignment: .topTrailing)
@@ -889,10 +896,7 @@ struct TrashView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                LinearGradient(
-                    colors: [Color.rafiAccent.opacity(0.18), Color(.systemBackground)],
-                    startPoint: .top, endPoint: .center)
-                    .ignoresSafeArea()
+                AuroraBackground()
                 if files.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "trash")

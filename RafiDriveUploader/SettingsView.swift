@@ -48,6 +48,8 @@ struct SettingsView: View {
                     TextField("المجلد الافتراضي (اختياري)", text: $folder)
                         .autocorrectionDisabled()
                 }
+                .listRowBackground(
+                    Color(.secondarySystemBackground).opacity(0.55))
 
                 Section {
                     Button {
@@ -68,6 +70,8 @@ struct SettingsView: View {
                 } footer: {
                     Text("يجرّب الشبكة المحلية أولاً، ثم النفق.")
                 }
+                .listRowBackground(
+                    Color(.secondarySystemBackground).opacity(0.55))
 
                 Section {
                     Toggle(isOn: Binding(
@@ -111,6 +115,8 @@ struct SettingsView: View {
                 } footer: {
                     Text("الجديد فقط عند التفعيل. المكرر يُتخطى بالبصمة.")
                 }
+                .listRowBackground(
+                    Color(.secondarySystemBackground).opacity(0.55))
 
                 Section {
                     Toggle(isOn: $nightOnly) {
@@ -144,6 +150,8 @@ struct SettingsView: View {
                 } footer: {
                     Text("السفر يوقف النسخ التلقائي كلياً. اليدوي يشتغل عادي.")
                 }
+                .listRowBackground(
+                    Color(.secondarySystemBackground).opacity(0.55))
 
                 Section {
                     Toggle(isOn: $biometricLock) {
@@ -165,6 +173,8 @@ struct SettingsView: View {
                 } header: {
                     Text("حماية ونسخ")
                 }
+                .listRowBackground(
+                    Color(.secondarySystemBackground).opacity(0.55))
 
                 Section {
                     Toggle(isOn: $mirrorPlanned) {
@@ -178,6 +188,8 @@ struct SettingsView: View {
                 } footer: {
                     Text("جاهزة بالتصميم. التفعيل يحتاج حساب تيليجرام ثانياً منك — ما نخترع حساباً.")
                 }
+                .listRowBackground(
+                    Color(.secondarySystemBackground).opacity(0.55))
 
                 if hasStoredToken {
                     Section {
@@ -187,8 +199,13 @@ struct SettingsView: View {
                             testResult = nil
                         }
                     }
+                    .listRowBackground(
+                        Color(.secondarySystemBackground).opacity(0.55))
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(AuroraBackground())
+            .tint(Color.rafiViolet)
             .navigationTitle("الإعدادات")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

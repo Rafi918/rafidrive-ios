@@ -225,7 +225,7 @@ struct MapPin: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(
                                 LinearGradient(
-                                    colors: [.pink, .purple, .cyan],
+                                    colors: [.rafiPink, .rafiViolet, .rafiCyan],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing))
                     }
@@ -234,7 +234,7 @@ struct MapPin: View {
                 .clipShape(Circle())
                 .overlay(
                     Circle().strokeBorder(
-                        LinearGradient(colors: [.pink, .purple, .cyan],
+                        LinearGradient(colors: [.rafiPink, .rafiViolet, .rafiCyan],
                                        startPoint: .topLeading,
                                        endPoint: .bottomTrailing),
                         lineWidth: 2.5))
@@ -247,7 +247,7 @@ struct MapPin: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(
-                            LinearGradient(colors: [.pink, .purple],
+                            LinearGradient(colors: [.rafiPink, .rafiViolet],
                                            startPoint: .leading,
                                            endPoint: .trailing),
                             in: Capsule())
@@ -256,7 +256,7 @@ struct MapPin: View {
                 }
             }
             Circle()
-                .fill(.purple)
+                .fill(Color.rafiViolet)
                 .frame(width: 6, height: 6)
                 .overlay(Circle().strokeBorder(.white, lineWidth: 1.5))
         }
@@ -308,11 +308,7 @@ struct ClusterListView: View {
                 .listRowBackground(Color.clear)
             }
             .scrollContentBackground(.hidden)
-            .background(
-                LinearGradient(
-                    colors: [Color.purple.opacity(0.14), Color(.systemBackground)],
-                    startPoint: .top, endPoint: .center)
-                    .ignoresSafeArea())
+            .background(AuroraBackground())
             .navigationTitle("\(group.files.count)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

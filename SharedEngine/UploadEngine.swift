@@ -63,6 +63,25 @@ final class UploadEngine: NSObject, ObservableObject {
     /// Throttles progress publishing from didSendBodyData (see there).
     private var lastProgressPublish = Date.distantPast
     private var persistSoonTask: Task<Void, Never>?
+    /// Why a queued item is not moving yet, short Arabic for its row.
+    /// Recomputed on every processQueue + watchdog tick. A queued row
+    /// must never show a bare «بالانتظار» with no reason: the gates
+    /// below (Wi-Fi/charging/night/travel, retry backoff) used to hold
+    /// items invisibly, which reads exactly like a hang.
+    @Published private(set) var waitReasons: [UUID: String] = [:]
+    /// Items the user explicitly said «ارفع الآن» for: auto-backup
+    /// gates do not hold these back (retries of the same attempt too).
+    private var gateOverrides: Set<UUID> = []
+    /// Last sign of life per uploading item (start, bytes sent, chunk
+    /// ack). The watchdog uses it to spot a pre-transfer hang — an
+    /// item stuck in hashing/ping/exists/init with no background task
+    /// yet — without ever touching a live background task.
+    private var lastProgressAt: [UUID: Date] = [:]
+    private var wakeTask: Task<Void, Never>?
+    private var watchdogTask: Task<Void, Never>?
+    #if !APP_EXTENSION
+    private var batteryObserver: NSObjectProtocol?
+    #endif
 
     static var isCharging: Bool {
         #if !APP_EXTENSION
@@ -103,6 +122,21 @@ final class UploadEngine: NSObject, ObservableObject {
         NetworkMonitor.shared.onChange = { [weak self] in
             Task { @MainActor in self?.processQueue() }
         }
+        // The first path update may already have fired before onChange
+        // was assigned; re-sync so the Wi-Fi gate sees reality now.
+        NetworkMonitor.shared.syncCurrentPath()
+        #if !APP_EXTENSION
+        // Charging gate: plugging in must start gated items. Nothing
+        // observed battery state before, so «شحن فقط» items waited
+        // until an unrelated foreground/network event.
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        batteryObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.batteryStateDidChangeNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.processQueue() }
+        }
+        #endif
+        startWatchdog()
         resumeQueue()
     }
 
@@ -173,6 +207,8 @@ final class UploadEngine: NSObject, ObservableObject {
         cancelTasks(for: id)
         updateItem(id) { $0.state = .paused; $0.errorMessage = nil }
         activeItemIDs.remove(id)
+        gateOverrides.remove(id)
+        lastProgressAt[id] = nil
         clearSpeed(id)
         persist()
         processQueue()
@@ -180,7 +216,26 @@ final class UploadEngine: NSObject, ObservableObject {
 
     func resume(_ id: UUID) {
         retryAfter[id] = nil
+        // An explicit resume means "now": auto-backup gates must not
+        // silently re-hold the item the user just restarted.
+        gateOverrides.insert(id)
         updateItem(id) { $0.state = .queued; $0.retryCount = 0; $0.errorMessage = nil }
+        persist()
+        processQueue()
+    }
+
+    /// Explicit «ارفع الآن» for a queued item held by an auto-backup
+    /// gate or a retry backoff: bypass both and start immediately.
+    func uploadNow(_ id: UUID) {
+        gateOverrides.insert(id)
+        retryAfter[id] = nil
+        if items.first(where: { $0.id == id })?.state == .queued {
+            // A stale active flag with no live attempt would exclude
+            // the item from processQueue forever; the user pressing
+            // play is proof nothing is actually moving.
+            activeItemIDs.remove(id)
+            updateItem(id) { $0.errorMessage = nil }
+        }
         persist()
         processQueue()
     }
@@ -194,6 +249,9 @@ final class UploadEngine: NSObject, ObservableObject {
         }
         items.removeAll { $0.id == id }
         activeItemIDs.remove(id)
+        gateOverrides.remove(id)
+        lastProgressAt[id] = nil
+        retryAfter[id] = nil
         persist()
         updateWidgetSnapshot(force: true)
         processQueue()
@@ -262,6 +320,12 @@ final class UploadEngine: NSObject, ObservableObject {
         for item in items where item.state == .paused || item.state == .failed {
             resume(item.id)
         }
+        // ▶ must also move queued items held by a gate/backoff —
+        // before, it did nothing for exactly the stuck-looking rows,
+        // so the obvious remedy on screen was a dead button.
+        for item in items where item.state == .queued {
+            uploadNow(item.id)
+        }
     }
 
     func clearDone() {
@@ -270,12 +334,16 @@ final class UploadEngine: NSObject, ObservableObject {
         finishedAutoThisSession = 0
         persist()
         updateWidgetSnapshot(force: true)
+        refreshWaitReasons()
     }
 
     /// Called on launch, on foreground, and from the BGAppRefreshTask.
     func resumeQueue() {
-        // Retry timers (Task.sleep) die with the process; after a
-        // relaunch nothing may stay blocked behind a stale retryAfter.
+        // Retry timers die with the process. A future retryAfter is
+        // kept (the backoff is still owed), but processQueue below
+        // re-arms the wake-up for it — before, nothing did, so an item
+        // relaunched inside its backoff stayed queued forever while
+        // the app remained open.
         retryAfter = retryAfter.filter { $0.value > Date() }
         mergePersistedQueue()
         // Re-attach to background tasks first (they may have been created
@@ -288,6 +356,7 @@ final class UploadEngine: NSObject, ObservableObject {
                     guard let meta = TaskMeta.decode(task.taskDescription) else { continue }
                     self.inflight[task.taskIdentifier] = meta
                     self.activeItemIDs.insert(meta.itemID)
+                    self.lastProgressAt[meta.itemID] = Date()
                     self.updateItem(meta.itemID) { $0.state = .uploading }
                 }
                 let liveItemIDs = Set(self.inflight.values.map { $0.itemID })
@@ -366,44 +435,202 @@ final class UploadEngine: NSObject, ObservableObject {
         // httpMaximumConnectionsPerHost; extra tasks simply wait in
         // the background daemon, which is exactly what we want.
         let now = Date()
-        let wifiBlocked = AutoBackupStore.wifiOnly && !NetworkMonitor.shared.isOnWiFi
-        let chargingBlocked = AutoBackupStore.chargingOnly && !Self.isCharging
-        let hour = Calendar.current.component(.hour, from: now)
-        let nightBlocked = AutoBackupStore.nightOnly && !(hour >= 23 || hour < 6)
-        let autoBlocked = wifiBlocked || chargingBlocked || nightBlocked
-            || AutoBackupStore.travelMode
+        let gates = currentGates(now: now)
         let ready = items.filter {
             $0.state == .queued
                 && !activeItemIDs.contains($0.id)
                 && (retryAfter[$0.id] ?? .distantPast) <= now
-                && !(autoBlocked && $0.isAutoBackup == true)
+                && !isGateBlocked($0, gates: gates)
         }
-        guard !ready.isEmpty else {
+        if ready.isEmpty {
             if !hasActiveWork { endLiveActivity() }
-            return
+        } else {
+            for next in ready {
+                activeItemIDs.insert(next.id)
+                lastProgressAt[next.id] = now
+                updateItem(next.id) { $0.state = .uploading; $0.errorMessage = nil }
+            }
+            persist()
+            startLiveActivityIfNeeded()
+            for next in ready {
+                Task { await startUpload(itemID: next.id) }
+            }
         }
-        for next in ready {
-            activeItemIDs.insert(next.id)
-            updateItem(next.id) { $0.state = .uploading; $0.errorMessage = nil }
+        // Even when nothing started: publish why each queued item is
+        // waiting, and arm the wake-up for when it can start on its
+        // own (retry expiry / 23:00). Skipping this on the empty path
+        // was the hang: gated/backoff items had no reason and no timer.
+        refreshWaitReasons(now: now, gates: gates)
+        scheduleWakeup(now: now, gates: gates)
+    }
+
+    /// Auto-backup gates, evaluated once per queue pass so the filter,
+    /// the wait reasons and the wake-up all agree.
+    private struct Gates {
+        var wifi: Bool
+        var charging: Bool
+        var night: Bool
+        var travel: Bool
+        var any: Bool { wifi || charging || night || travel }
+    }
+
+    private func currentGates(now: Date) -> Gates {
+        let hour = Calendar.current.component(.hour, from: now)
+        return Gates(
+            wifi: AutoBackupStore.wifiOnly && !NetworkMonitor.shared.isOnWiFi,
+            charging: AutoBackupStore.chargingOnly && !Self.isCharging,
+            night: AutoBackupStore.nightOnly && !(hour >= 23 || hour < 6),
+            travel: AutoBackupStore.travelMode)
+    }
+
+    private func isGateBlocked(_ item: UploadItem, gates: Gates) -> Bool {
+        gates.any && item.isAutoBackup == true
+            && !gateOverrides.contains(item.id)
+    }
+
+    /// Short Arabic reason per waiting item, shown on its row. Gate
+    /// first (it outlasts a backoff), then the retry countdown.
+    private func refreshWaitReasons(now: Date = Date(), gates: Gates? = nil) {
+        let gates = gates ?? currentGates(now: now)
+        var reasons: [UUID: String] = [:]
+        for item in items {
+            switch item.state {
+            case .queued:
+                if isGateBlocked(item, gates: gates) {
+                    reasons[item.id] = gateReason(gates)
+                } else if let retry = retryAfter[item.id], retry > now {
+                    let secs = max(1, Int(retry.timeIntervalSince(now).rounded(.up)))
+                    reasons[item.id] = "إعادة محاولة بعد \(secs) ث"
+                } else if activeItemIDs.contains(item.id) {
+                    reasons[item.id] = "يجهّز…"
+                } else {
+                    reasons[item.id] = "يبدأ هسه…"
+                }
+            case .uploading:
+                // Hashing/ping/exists/init phase: no background task
+                // exists yet and bytes are still 0 — say so instead
+                // of looking frozen at 0%.
+                if item.bytesSent == 0,
+                   !inflight.values.contains(where: { $0.itemID == item.id }) {
+                    reasons[item.id] = "يجهّز الرفع…"
+                }
+            default:
+                break
+            }
         }
-        persist()
-        startLiveActivityIfNeeded()
-        for next in ready {
-            Task { await startUpload(itemID: next.id) }
+        if reasons != waitReasons { waitReasons = reasons }
+    }
+
+    private func gateReason(_ gates: Gates) -> String {
+        if gates.travel { return "موقوف: وضع السفر" }
+        if gates.night { return "ينتظر الساعة 11 بالليل" }
+        if gates.wifi {
+            return NetworkMonitor.shared.hasReceivedPath
+                ? "ينتظر Wi-Fi" : "يتحقق من الشبكة…"
+        }
+        return "ينتظر الشحن"
+    }
+
+    /// Arm one wake-up for the earliest moment a queued item becomes
+    /// ready on its own: a retry backoff expiring, or the night gate
+    /// opening at 23:00. Event gates (Wi-Fi appearing, plugging in,
+    /// travel toggle) re-run processQueue themselves, and the
+    /// watchdog is the backstop if an event is ever missed.
+    private func scheduleWakeup(now: Date, gates: Gates) {
+        var candidates: [Date] = []
+        for item in items where item.state == .queued {
+            if let retry = retryAfter[item.id], retry > now {
+                candidates.append(retry)
+            }
+        }
+        if gates.night,
+           items.contains(where: {
+               $0.state == .queued && isGateBlocked($0, gates: gates)
+           }),
+           let nightStart = Calendar.current.nextDate(
+               after: now,
+               matching: DateComponents(hour: 23, minute: 0, second: 5),
+               matchingPolicy: .nextTime) {
+            candidates.append(nightStart)
+        }
+        wakeTask?.cancel()
+        wakeTask = nil
+        guard let next = candidates.min() else { return }
+        // Cap the sleep at an hour: processQueue re-arms on every
+        // pass, so a long night wait stays honest across suspension
+        // and settings changes instead of sleeping through them.
+        let delay = min(max(next.timeIntervalSince(now), 0.2), 3600)
+        wakeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self?.processQueue()
         }
     }
 
-    /// Still the same live upload? Pause/remove/edit during an await
+    /// Backstop so no item can sit forever while this process lives:
+    /// every 15s with active work, clear a stale active flag on a
+    /// queued item (that combination excludes it from processQueue
+    /// permanently and no live attempt owns a queued item), fail over
+    /// a pre-transfer hang (uploading 3+ minutes with no background
+    /// task, no pending chunks and no slicing — hashing/ping/exists/
+    /// init all time out far sooner; the retry re-runs them), then
+    /// re-run processQueue so a gate that opened without an event
+    /// reaching us still starts work. Live background tasks are
+    /// never touched, so background transfer is unaffected; while
+    /// the app is suspended this pauses with it and scenePhase /
+    /// network monitor / BGAppRefresh cover the return.
+    private func startWatchdog() {
+        watchdogTask?.cancel()
+        watchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                // 1s while a retry countdown is on screen so it ticks
+                // smoothly; 15s otherwise (pure backstop).
+                let countingDown = self?.retryAfter.values
+                    .contains { $0 > Date() } ?? false
+                try? await Task.sleep(for: .seconds(countingDown ? 1 : 15))
+                guard let self else { return }
+                guard !Task.isCancelled, self.hasActiveWork else { continue }
+                self.watchdogTick()
+            }
+        }
+    }
+
+    private func watchdogTick() {
+        let now = Date()
+        for item in items {
+            if item.state == .queued, activeItemIDs.contains(item.id) {
+                activeItemIDs.remove(item.id)
+            } else if item.state == .uploading,
+                      activeItemIDs.contains(item.id),
+                      !slicingInFlight.contains(item.id),
+                      (pendingChunkOffsets[item.id]?.isEmpty ?? true),
+                      !inflight.values.contains(where: { $0.itemID == item.id }),
+                      let last = lastProgressAt[item.id],
+                      now.timeIntervalSince(last) > 180 {
+                fail(item.id, message: "تأخر بدء الرفع، إعادة محاولة",
+                     retryable: true)
+            }
+        }
+        processQueue()
+    }
+
+    /// Still the same live upload? Pause/remove/fail during an await
     /// (hashing, init, status, complete) must stop this attempt from
-    /// creating tasks or marking the item done behind the user.
-    private func isStillActive(_ itemID: UUID) -> Bool {
+    /// creating tasks or marking the item done behind the user. The
+    /// generation check matters when a retry has already restarted
+    /// the item (state/active look live again, but they belong to the
+    /// new attempt — the old one must not create duplicate tasks).
+    private func isStillActive(_ itemID: UUID, generation: Int? = nil) -> Bool {
         items.first(where: { $0.id == itemID })?.state == .uploading
             && activeItemIDs.contains(itemID)
+            && (generation == nil
+                || (scheduleGeneration[itemID] ?? 0) == generation)
     }
 
     private func startUpload(itemID: UUID) async {
         guard let item = items.first(where: { $0.id == itemID }),
               item.state == .uploading, activeItemIDs.contains(itemID) else { return }
+        let generation = scheduleGeneration[itemID] ?? 0
         guard let token = KeychainStore.appToken, !token.isEmpty else {
             fail(itemID, message: APIError.notConfigured.localizedDescription, retryable: false)
             return
@@ -436,28 +663,36 @@ final class UploadEngine: NSObject, ObservableObject {
                     return
                 }
             }
-            guard isStillActive(itemID) else { return }
+            guard isStillActive(itemID, generation: generation) else { return }
             let resolved = try await resolvedTask
             connection = resolved.kind
-            guard isStillActive(itemID) else { return }
+            lastProgressAt[itemID] = Date()
+            guard isStillActive(itemID, generation: generation) else { return }
             if let hash,
                await APIClient.existsOnServer(base: resolved.base, token: token,
                                               hash: hash, size: item.size) {
+                guard isStillActive(itemID, generation: generation) else { return }
                 UploadedRegistry.record(hash: hash, name: item.name, size: item.size)
                 markDuplicate(itemID)
                 return
             }
             // Fresh snapshot: the entry copy may predate an edit.
             guard let fresh = items.first(where: { $0.id == itemID }),
-                  isStillActive(itemID) else { return }
+                  isStillActive(itemID, generation: generation) else { return }
+            lastProgressAt[itemID] = Date()
             if fresh.isChunked {
-                try await startChunked(item: fresh, base: resolved.base, token: token)
+                try await startChunked(item: fresh, base: resolved.base,
+                                       token: token, generation: generation)
             } else {
                 try startOneShot(item: fresh, base: resolved.base, token: token)
             }
         } catch let error as APIError {
+            // A stale attempt (paused/watchdog-failed, then retried)
+            // must not fail the attempt that replaced it.
+            guard (scheduleGeneration[itemID] ?? 0) == generation else { return }
             fail(itemID, message: APIClient.friendly(error), retryable: error.isRetryable)
         } catch {
+            guard (scheduleGeneration[itemID] ?? 0) == generation else { return }
             fail(itemID, message: APIClient.friendly(error), retryable: true)
         }
     }
@@ -478,7 +713,8 @@ final class UploadEngine: NSObject, ObservableObject {
         task.resume()
     }
 
-    private func startChunked(item: UploadItem, base: String, token: String) async throws {
+    private func startChunked(item: UploadItem, base: String, token: String,
+                              generation: Int) async throws {
         var current = item
         if current.uploadID == nil {
             let initResult = try await APIClient.initUpload(base: base, token: token, item: current)
@@ -507,7 +743,8 @@ final class UploadEngine: NSObject, ObservableObject {
             $0.bytesSent = completed.reduce(Int64(0)) { $0 + current.chunkLength(at: $1) }
         }
         persist()
-        guard isStillActive(item.id) else { return }
+        lastProgressAt[item.id] = Date()
+        guard isStillActive(item.id, generation: generation) else { return }
         pendingChunkOffsets[item.id] = current.allChunkOffsets.filter { !completed.contains($0) }
         scheduleChunks(itemID: item.id, base: base, token: token)
     }
@@ -705,6 +942,8 @@ final class UploadEngine: NSObject, ObservableObject {
         }
         deleteLocalFiles(for: item)
         activeItemIDs.remove(itemID)
+        gateOverrides.remove(itemID)
+        lastProgressAt[itemID] = nil
         clearSpeed(itemID)
         persist()
         updateLiveActivity(force: true)
@@ -725,6 +964,8 @@ final class UploadEngine: NSObject, ObservableObject {
         if let hash = item.contentHash {
             UploadedRegistry.record(hash: hash, name: item.name, size: item.size)
         }
+        gateOverrides.remove(itemID)
+        lastProgressAt[itemID] = nil
         finishedThisSession += 1
         if item.isAutoBackup == true { finishedAutoThisSession += 1 }
         completionTick += 1
@@ -776,11 +1017,12 @@ final class UploadEngine: NSObject, ObservableObject {
                 if !$0.isChunked { $0.bytesSent = 0 }
             }
             persist()
-            Task {
-                try? await Task.sleep(for: .seconds(delay))
-                processQueue()
-            }
+            // No private sleep timer here: processQueue below arms
+            // the shared wake-up for retryAfter (and re-arms it after
+            // a relaunch, which a Task.sleep here never survived).
         } else {
+            gateOverrides.remove(itemID)
+            lastProgressAt[itemID] = nil
             clearSpeed(itemID)
             updateItem(itemID) { $0.state = .failed; $0.errorMessage = message }
             persist()
@@ -1052,6 +1294,7 @@ extension UploadEngine: URLSessionTaskDelegate, URLSessionDataDelegate {
                     let base = item.isChunked ? item.completedBytes : 0
                     item.bytesSent = min(item.size, base + inflightTotal)
                 }
+                self.lastProgressAt[itemID] = now
                 self.sampleSpeed(itemID: itemID)
             }
             self.updateLiveActivity()
@@ -1093,6 +1336,7 @@ extension UploadEngine: URLSessionTaskDelegate, URLSessionDataDelegate {
                     self.markDone(meta.itemID)
                 } else {
                     if let name = meta.chunkFileName { self.deleteChunkFile(name) }
+                    self.lastProgressAt[meta.itemID] = Date()
                     self.updateItem(meta.itemID) { item in
                         if !item.completedOffsets.contains(meta.offset) {
                             item.completedOffsets.append(meta.offset)

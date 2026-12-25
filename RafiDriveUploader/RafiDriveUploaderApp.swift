@@ -40,7 +40,7 @@ struct RafiDriveUploaderApp: App {
                 // Arabic-first UI, right-to-left everywhere.
                 .environment(\.layoutDirection, .rightToLeft)
                 .environment(\.locale, Locale(identifier: "ar"))
-                .tint(Color("AccentColor"))
+                .tint(Color.rafiViolet)
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         engine.resumeQueue()

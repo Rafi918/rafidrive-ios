@@ -123,4 +123,38 @@ enum ByteFormat {
         defer { lock.unlock() }
         return formatter.string(fromByteCount: bytes)
     }
+
+    /// Short, spaceless form for tight cells (stats card):
+    /// "297MB", "1.2GB", "850KB" — at most 6 characters, so the
+    /// value never truncates to "297…" the way the localised
+    /// "297.4 MB" did in a quarter-width cell. 1000-based, like
+    /// ByteCountFormatter's .file style above.
+    static func compact(_ bytes: Int64) -> String {
+        let units = ["B", "KB", "MB", "GB", "TB", "PB"]
+        var value = Double(max(bytes, 0))
+        var unit = 0
+        while value >= 1000, unit < units.count - 1 {
+            value /= 1000
+            unit += 1
+        }
+        if value >= 999.5, unit < units.count - 1 {
+            value /= 1000
+            unit += 1
+        }
+        let text: String
+        if unit == 0 || value >= 100 {
+            text = String(Int(value.rounded()))
+        } else if value >= 10 {
+            text = String(format: "%.1f", value)
+        } else {
+            text = String(format: "%.2f", value)
+        }
+        // Trim a trailing ".0"/"0" so "1.0GB" reads "1GB".
+        var trimmed = text
+        if trimmed.contains(".") {
+            while trimmed.hasSuffix("0") { trimmed.removeLast() }
+            if trimmed.hasSuffix(".") { trimmed.removeLast() }
+        }
+        return trimmed + units[unit]
+    }
 }

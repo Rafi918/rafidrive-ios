@@ -29,14 +29,11 @@ struct LockView: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: [Color.rafiAccent.opacity(0.35), Color(.systemBackground)],
-                startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea()
+            AuroraBackground()
             VStack(spacing: 18) {
                 Image(systemName: "lock.shield.fill")
                     .font(.system(size: 54))
-                    .foregroundStyle(Color.rafiAccent)
+                    .foregroundStyle(LinearGradient.rafiGradient)
                 Text("RafiDrive")
                     .font(.title.bold())
                 Button {

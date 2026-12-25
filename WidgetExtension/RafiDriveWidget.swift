@@ -88,7 +88,7 @@ struct UploadWidgetView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Image(systemName: "arrow.up.circle.fill")
-                        .foregroundStyle(Color.rafiAccent)
+                        .foregroundStyle(LinearGradient.rafiGradient)
                     Text("RafiDrive").font(.headline)
                     Spacer()
                     Text("\(Int(entry.progress * 100))٪")
@@ -133,7 +133,7 @@ struct UploadLiveActivity: Widget {
             HStack(spacing: 12) {
                 Image(systemName: "arrow.up.circle.fill")
                     .font(.title2)
-                    .foregroundStyle(Color.rafiAccent)
+                    .foregroundStyle(LinearGradient.rafiGradient)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text(context.state.currentName.isEmpty
