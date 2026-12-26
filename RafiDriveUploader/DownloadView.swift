@@ -1032,7 +1032,7 @@ final class BrowserModel: ObservableObject {
         webView = WKWebView(frame: .zero, configuration: config)
         webView.customUserAgent = DownloadBrowser.userAgent
         webView.allowsBackForwardNavigationGestures = true
-        webView.allowsLinkPreview = true
+        webView.allowsLinkPreview = false // our own long-press menu
         webView.scrollView.keyboardDismissMode = .onDrag
         webView.isFindInteractionEnabled = true
         webView.underPageBackgroundColor = .black
@@ -1059,23 +1059,75 @@ final class BrowserModel: ObservableObject {
         }
     }
 
-    /// Light, safe ad/tracker blocking: a short known-host list.
+    /// Ad hosts blocked at network level + in navigation policy.
+    /// Rotating popunder domains (rm358-style) are caught by the
+    /// navigation heuristics in the Coordinator, not this list.
+    static let adHosts: [String] = [
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+        "adservice.google.com", "pagead2.googlesyndication.com",
+        "amazon-adsystem.com", "ads.yahoo.com", "scorecardresearch.com",
+        "outbrain.com", "taboola.com", "popads.net", "popcash.net",
+        "propellerads.com", "adsterra.com", "exoclick.com",
+        "hilltopads.net", "clickadu.com", "monetag.com", "richads.com",
+        "admaven.com", "adcash.com", "juicyads.com", "trafficjunky.net",
+        "plugrush.com", "adnium.com", "ero-advertising.com",
+        "trafficstars.com", "realsrv.com", "tsyndicate.com",
+        "onclickads.net", "onclickmax.com", "popmyads.com",
+        "ad-maven.com", "clickaine.com", "adskeeper.com",
+        "mgid.com", "revcontent.com", "content.ad", "zergnet.com",
+        "onesignal.com", "pushwoosh.com", "gravitec.net",
+        "pushengage.com", "subscribers.com", "izooto.com",
+    ]
+
+    static func isAdHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased() else { return false }
+        return adHosts.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    /// Light, safe ad/tracker blocking: known hosts + hiding the
+    /// fake "allow notifications" prompts download sites inject.
     /// Compiled once by WebKit; never blocks page content itself.
     private static func installAdBlock(on config: WKWebViewConfiguration) {
-        let hosts = ["doubleclick.net", "googlesyndication.com",
-                     "googleadservices.com", "adservice.google.com",
-                     "pagead2.googlesyndication.com", "amazon-adsystem.com",
-                     "ads.yahoo.com", "scorecardresearch.com",
-                     "outbrain.com", "taboola.com", "popads.net",
-                     "propellerads.com", "adsterra.com", "exoclick.com"]
-        let rules = hosts.map {
+        var rules = adHosts.map {
             "{\"trigger\":{\"url-filter\":\"^https?://([^/]+\\.)?\($0.replacingOccurrences(of: ".", with: "\\\\."))/\"},\"action\":{\"type\":\"block\"}}"
-        }.joined(separator: ",")
+        }
+        rules.append(
+            "{\"trigger\":{\"url-filter\":\".*\"},\"action\":{\"type\":\"css-display-none\","
+            + "\"selector\":\"#onesignal-slidedown-container,.onesignal-slidedown-container,"
+            + "#onesignal-popover-container,.push-notification-prompt,"
+            + "[class*=notification-prompt],[id*=notification-prompt],"
+            + "[class*=push-prompt],[id*=push-prompt]\"}}")
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "rafidrive-light-ads",
-            encodedContentRuleList: "[\(rules)]") { list, _ in
+            forIdentifier: "rafidrive-ads-v2",
+            encodedContentRuleList: "[\(rules.joined(separator: ","))]") { list, _ in
             if let list { config.userContentController.add(list) }
         }
+        // Notification API: always denied, silently — sites get a
+        // clean "denied" instead of nagging Rafi. window.open with
+        // no user activation (classic popunder) returns null.
+        let guardJS = """
+        (function(){
+          try {
+            var denied = function(){ return Promise.resolve('denied'); };
+            if (window.Notification) {
+              Notification.requestPermission = denied;
+              try { Object.defineProperty(Notification, 'permission',
+                    { get: function(){ return 'denied'; } }); } catch(e) {}
+            }
+          } catch(e) {}
+          try {
+            var realOpen = window.open;
+            window.open = function(url, name, features) {
+              if (navigator.userActivation &&
+                  !navigator.userActivation.isActive) return null;
+              return realOpen.call(window, url, name, features);
+            };
+          } catch(e) {}
+        })();
+        """
+        config.userContentController.addUserScript(WKUserScript(
+            source: guardJS, injectionTime: .atDocumentStart,
+            forMainFrameOnly: false))
     }
 
     @objc private func pullRefresh() {
@@ -1160,6 +1212,15 @@ final class BrowserModel: ObservableObject {
           document.querySelectorAll('a[href]').forEach(function(a) {
             add(a.href, a.innerText || a.title || '');
           });
+          document.querySelectorAll('[data-download-url],[data-url],[data-href]')
+            .forEach(function(m) {
+              add(m.getAttribute('data-download-url') ||
+                  m.getAttribute('data-url') ||
+                  m.getAttribute('data-href'),
+                  m.innerText || '');
+            });
+          document.querySelectorAll('form[action]')
+            .forEach(function(f) { add(f.action, ''); });
           document.querySelectorAll('video[src], audio[src], source[src]')
             .forEach(function(m) { add(m.src, ''); });
           return JSON.stringify(out.slice(0, 300));
@@ -1202,20 +1263,82 @@ struct WebView: UIViewRepresentable {
         let model: BrowserModel
         init(model: BrowserModel) { self.model = model }
 
-        /// Tapping a download link (download attribute / file type)
-        /// hands it to the background engine instead of navigating.
+        /// When the user last tapped a link/submitted a form —
+        /// ad redirects fire within moments of a tap, real
+        /// download pages navigate on the tap itself.
+        private var lastUserTapAt = Date.distantPast
+        private var lastMainHost: String?
+
+        static func isFileURL(_ url: URL) -> Bool {
+            if DownloadBrowser.fileExtensions
+                .contains(url.pathExtension.lowercased()) { return true }
+            // ?file=game.iso style links
+            if let query = url.query?.lowercased() {
+                for ext in DownloadBrowser.fileExtensions
+                where query.contains("." + ext) { return true }
+            }
+            return false
+        }
+
+        private static func sameSite(_ a: String?, _ b: String?) -> Bool {
+            guard let a = a?.lowercased(), let b = b?.lowercased()
+            else { return false }
+            if a == b { return true }
+            let rootA = a.split(separator: ".").suffix(2).joined(separator: ".")
+            let rootB = b.split(separator: ".").suffix(2).joined(separator: ".")
+            return rootA == rootB
+        }
+
+        /// Tapping a download link hands it to the background
+        /// engine (after Safari-style confirmation). Ad redirects
+        /// and popunders are stopped here, before they hijack
+        /// the page Rafi is on.
         func webView(_ webView: WKWebView,
                      decidePolicyFor navigationAction: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            if let url = navigationAction.request.url,
-               navigationAction.shouldPerformDownload
-                || (navigationAction.navigationType == .linkActivated
-                    && DownloadBrowser.fileExtensions
-                        .contains(url.pathExtension.lowercased())) {
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.allow); return
+            }
+            let scheme = url.scheme?.lowercased() ?? ""
+            guard scheme == "http" || scheme == "https" else {
+                // tel:/mailto:/intent: etc — never leave the app
+                // into an ad's hands.
+                decisionHandler(.cancel); return
+            }
+            let userTapped = navigationAction.navigationType == .linkActivated
+                || navigationAction.navigationType == .formSubmitted
+            if userTapped { lastUserTapAt = Date() }
+
+            if navigationAction.shouldPerformDownload || Self.isFileURL(url) {
                 decisionHandler(.cancel)
                 Task { @MainActor in self.model.onDownload?(url) }
                 return
             }
+            // Known ad host: never navigate there.
+            if BrowserModel.isAdHost(url.host) {
+                decisionHandler(.cancel); return
+            }
+            let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            let fromMainFrame = navigationAction.sourceFrame.isMainFrame
+            if isMainFrame, !userTapped,
+               navigationAction.navigationType == .other {
+                let crossSite = !Self.sameSite(url.host,
+                                               webView.url?.host ?? lastMainHost)
+                // An ad iframe navigating the whole page away.
+                if crossSite, !fromMainFrame {
+                    decisionHandler(.cancel); return
+                }
+                // JS/meta redirect to another site right after a
+                // tap = the romsfun popunder bounce. The real
+                // download flow either stays on-site or lands on
+                // a file (handled above). User can still type or
+                // tap any link deliberately.
+                if crossSite,
+                   Date().timeIntervalSince(lastUserTapAt) < 2.5 {
+                    decisionHandler(.cancel); return
+                }
+            }
+            if isMainFrame { lastMainHost = url.host }
             decisionHandler(.allow)
         }
 
@@ -1226,7 +1349,12 @@ struct WebView: UIViewRepresentable {
                      decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
             let http = navigationResponse.response as? HTTPURLResponse
             let disposition = http?.value(forHTTPHeaderField: "Content-Disposition") ?? ""
-            if !navigationResponse.canShowMIMEType
+            let mime = (navigationResponse.response.mimeType ?? "").lowercased()
+            let fileMime = mime == "application/octet-stream"
+                || mime.contains("iso9660") || mime.contains("x-iso")
+                || mime == "application/x-msdownload"
+                || mime == "application/vnd.android.package-archive"
+            if !navigationResponse.canShowMIMEType || fileMime
                 || disposition.lowercased().contains("attachment") {
                 decisionHandler(.cancel)
                 if let url = navigationResponse.response.url {
@@ -1317,22 +1445,69 @@ struct WebView: UIViewRepresentable {
             decisionHandler(.deny)
         }
 
-        /// target=_blank links load in the same view.
+        /// New-window requests: a real tapped target=_blank link
+        /// loads here; a script-opened window (popunder — the
+        /// romsfun ad bounce) is dropped, unless it IS the file.
         func webView(_ webView: WKWebView,
                      createWebViewWith configuration: WKWebViewConfiguration,
                      for navigationAction: WKNavigationAction,
                      windowFeatures: WKWindowFeatures) -> WKWebView? {
-            if navigationAction.targetFrame == nil,
-               let url = navigationAction.request.url {
-                if navigationAction.shouldPerformDownload
-                    || DownloadBrowser.fileExtensions
-                        .contains(url.pathExtension.lowercased()) {
-                    Task { @MainActor in self.model.onDownload?(url) }
-                } else {
+            guard let url = navigationAction.request.url else { return nil }
+            if navigationAction.shouldPerformDownload || Self.isFileURL(url) {
+                Task { @MainActor in self.model.onDownload?(url) }
+                return nil
+            }
+            if BrowserModel.isAdHost(url.host) { return nil }
+            let tapped = navigationAction.navigationType == .linkActivated
+            if tapped || Self.sameSite(url.host, webView.url?.host) {
+                webView.load(URLRequest(url: url))
+            }
+            // else: popunder — silently dropped, page stays put.
+            return nil
+        }
+
+        /// Long-press a link: OUR menu, «نزّل هذا الملف» first —
+        /// the system menu had no download option at all.
+        func webView(_ webView: WKWebView,
+                     contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo,
+                     completionHandler: @escaping (UIContextMenuConfiguration?) -> Void) {
+            guard let url = elementInfo.linkURL else {
+                completionHandler(nil); return
+            }
+            let model = self.model
+            let config = UIContextMenuConfiguration(
+                identifier: nil, previewProvider: nil) { _ in
+                let download = UIAction(
+                    title: "نزّل هذا الملف",
+                    image: UIImage(systemName: "arrow.down.circle.fill")) { _ in
+                    Task { @MainActor in model.onDownload?(url) }
+                }
+                let open = UIAction(
+                    title: "افتح",
+                    image: UIImage(systemName: "safari")) { _ in
                     webView.load(URLRequest(url: url))
                 }
+                let copy = UIAction(
+                    title: "انسخ الرابط",
+                    image: UIImage(systemName: "doc.on.doc")) { _ in
+                    UIPasteboard.general.string = url.absoluteString
+                }
+                let share = UIAction(
+                    title: "مشاركة",
+                    image: UIImage(systemName: "square.and.arrow.up")) { _ in
+                    let sheet = UIActivityViewController(
+                        activityItems: [url], applicationActivities: nil)
+                    var top = webView.window?.rootViewController
+                    while let presented = top?.presentedViewController {
+                        top = presented
+                    }
+                    sheet.popoverPresentationController?.sourceView = webView
+                    top?.present(sheet, animated: true)
+                }
+                return UIMenu(title: url.host ?? "",
+                              children: [download, open, copy, share])
             }
-            return nil
+            completionHandler(config)
         }
     }
 }
