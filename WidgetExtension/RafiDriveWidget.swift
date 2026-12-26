@@ -8,6 +8,7 @@ struct RafiDriveWidgetBundle: WidgetBundle {
     var body: some Widget {
         RafiDriveWidget()
         UploadLiveActivity()
+        DownloadLiveActivity()
     }
 }
 
@@ -190,6 +191,85 @@ struct UploadLiveActivity: Widget {
                     .font(.caption.monospacedDigit())
             } minimal: {
                 Image(systemName: "arrow.up.circle.fill")
+                    .foregroundStyle(Color.rafiAccent)
+            }
+        }
+    }
+}
+
+
+// MARK: - Download Live Activity + Dynamic Island
+
+struct DownloadLiveActivity: Widget {
+    var body: some WidgetConfiguration {
+        ActivityConfiguration(for: DownloadActivityAttributes.self) { context in
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(LinearGradient.rafiGradient)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(context.state.currentName.isEmpty
+                             ? "RafiDrive" : context.state.currentName)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Text("\(Int(context.state.progress * 100))٪")
+                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                    }
+                    ProgressView(value: context.state.progress)
+                        .tint(Color.rafiAccent)
+                    Text(context.state.waitingForNetwork
+                         ? "ينتظر رجوع النت…"
+                         : "\(context.state.bytesText)"
+                           + (context.state.speedText.isEmpty
+                              ? "" : " · \(context.state.speedText)"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding()
+            .environment(\.layoutDirection, .rightToLeft)
+            .activityBackgroundTint(Color(.systemBackground).opacity(0.85))
+        } dynamicIsland: { context in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundStyle(Color.rafiAccent)
+                        .font(.title3)
+                }
+                DynamicIslandExpandedRegion(.trailing) {
+                    Text("\(Int(context.state.progress * 100))٪")
+                        .font(.headline.monospacedDigit())
+                }
+                DynamicIslandExpandedRegion(.center) {
+                    Text(context.state.currentName)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                DynamicIslandExpandedRegion(.bottom) {
+                    VStack(spacing: 4) {
+                        ProgressView(value: context.state.progress)
+                            .tint(Color.rafiAccent)
+                        Text(context.state.waitingForNetwork
+                             ? "ينتظر رجوع النت…"
+                             : "\(context.state.bytesText)"
+                               + (context.state.speedText.isEmpty
+                                  ? "" : " · \(context.state.speedText)"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } compactLeading: {
+                Image(systemName: "arrow.down.circle.fill")
+                    .foregroundStyle(Color.rafiAccent)
+            } compactTrailing: {
+                Text("\(Int(context.state.progress * 100))٪")
+                    .font(.caption.monospacedDigit())
+            } minimal: {
+                Image(systemName: "arrow.down.circle.fill")
                     .foregroundStyle(Color.rafiAccent)
             }
         }

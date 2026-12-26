@@ -1,6 +1,8 @@
+import ActivityKit
 import Combine
 import CryptoKit
 import Foundation
+import UIKit
 import UserNotifications
 
 /// Background download engine — the mirror of UploadEngine.
@@ -45,6 +47,9 @@ struct DownloadSegment: Codable, Equatable {
     var end: Int64          // inclusive
     var received: Int64 = 0
     var done = false
+    /// Resume blob from a cancelled/failed segment task, so a network
+    /// drop restarts this segment from the same byte, not from zero.
+    var resumeData: Data?
     var length: Int64 { end - start + 1 }
 }
 
@@ -94,6 +99,12 @@ final class DownloadEngine: NSObject, ObservableObject {
     private var speedSamples: [UUID: (bytes: Int64, date: Date)] = [:]
     private var lastProgressPublish = Date.distantPast
     private var probing: Set<UUID> = []
+    /// Bumped whenever a waiting item is woken early (network back),
+    /// so stale backoff timers become no-ops instead of double-starts.
+    private var wakeGeneration: [UUID: Int] = [:]
+    private var liveActivity: Activity<DownloadActivityAttributes>?
+    private var lastActivityUpdate = Date.distantPast
+    private var lastActivityPercent = -1
 
     // nonisolated: pure FileManager paths, read from DownloadItem
     // (nonisolated) and delegate contexts. FileManager is thread-safe.
@@ -139,6 +150,13 @@ final class DownloadEngine: NSObject, ObservableObject {
         session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         items = load()
         favorites = loadFavorites()
+        // Network back = wake waiting downloads immediately instead
+        // of sitting out their backoff timer. NWPathMonitor is a
+        // system callback, not polling: zero CPU while idle.
+        NetworkMonitor.shared.addObserver { [weak self] online in
+            guard online else { return }
+            Task { @MainActor in self?.resumeWaitingForNetwork() }
+        }
         reattach()
         drainSharedURLs()
     }
@@ -186,6 +204,7 @@ final class DownloadEngine: NSObject, ObservableObject {
         }
         for taskID in ids { inflight[taskID] = nil }
         persist()
+        refreshLiveActivity(force: true)
     }
 
     func resume(_ id: UUID) {
@@ -285,6 +304,7 @@ final class DownloadEngine: NSObject, ObservableObject {
         else { return }
         update(id) { $0.state = .downloading; $0.errorMessage = nil }
         persist()
+        startLiveActivityIfNeeded()
         if item.isSegmented {
             startMissingSegments(id)
             return
@@ -398,10 +418,15 @@ final class DownloadEngine: NSObject, ObservableObject {
             if inflight.values.contains(where: { $0.itemID == id && $0.segment == index }) {
                 continue
             }
-            guard let request = request(
-                for: item, range: "bytes=\(segment.start)-\(segment.end)")
-            else { continue }
-            let task = session.downloadTask(with: request)
+            let task: URLSessionDownloadTask
+            if let resume = segment.resumeData {
+                // Same-point resume for this segment after a drop.
+                task = session.downloadTask(withResumeData: resume)
+                update(id) { $0.segments[index].resumeData = nil }
+            } else if let request = request(
+                for: item, range: "bytes=\(segment.start)-\(segment.end)") {
+                task = session.downloadTask(with: request)
+            } else { continue }
             task.taskDescription = "\(id.uuidString)|\(index)"
             task.priority = URLSessionTask.highPriority
             task.countOfBytesClientExpectsToReceive = segment.length
@@ -468,6 +493,7 @@ final class DownloadEngine: NSObject, ObservableObject {
         speedSamples[id] = nil
         completionTick += 1
         persist()
+        refreshLiveActivity(force: true)
         if let item = items.first(where: { $0.id == id }) {
             notify(title: "اكتمل التنزيل", body: item.name)
             if let url = item.localURL {
@@ -482,11 +508,40 @@ final class DownloadEngine: NSObject, ObservableObject {
         }
     }
 
-    private func fail(_ id: UUID, message: String, retryable: Bool) {
+    /// Errors that mean "the network went away", not "this file is
+    /// broken": they never burn the retry budget and never mark the
+    /// item failed — it waits, then resumes from the same byte when
+    /// connectivity returns (path monitor wakes it instantly; the
+    /// gentle timer below is only a safety net).
+    private nonisolated static func isNetworkError(_ error: Error) -> Bool {
+        let code = (error as NSError).code
+        return [NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost,
+                NSURLErrorTimedOut, NSURLErrorCannotConnectToHost,
+                NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed,
+                NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff]
+            .contains(code)
+    }
+
+    private func fail(_ id: UUID, message: String, retryable: Bool,
+                      network: Bool = false) {
         guard let item = items.first(where: { $0.id == id }),
               item.state != .done, item.state != .paused else { return }
         let ids = inflight.filter { $0.value.itemID == id }.map { $0.key }
-        if retryable, item.retryCount < 8 {
+        if network {
+            // Quiet wait: 15s → 30s → 60s cap, no CPU loop, and the
+            // path monitor usually wakes it long before the timer.
+            let attempt = item.retryCount + 1
+            let delay = min(60.0, 15.0 * pow(2.0, Double(min(attempt, 3) - 1)))
+            update(id) {
+                $0.state = .queued
+                $0.retryCount = attempt
+                $0.errorMessage = "ينتظر رجوع النت…"
+            }
+            speeds[id] = nil
+            persist()
+            refreshLiveActivity(force: true)
+            scheduleWake(id, after: delay)
+        } else if retryable, item.retryCount < 8 {
             let attempt = item.retryCount + 1
             let delay = min(60.0, pow(2.0, Double(attempt))) + Double.random(in: 0...1)
             update(id) {
@@ -496,13 +551,7 @@ final class DownloadEngine: NSObject, ObservableObject {
             }
             speeds[id] = nil
             persist()
-            Task { [weak self] in
-                try? await Task.sleep(for: .seconds(delay))
-                guard let self,
-                      self.items.first(where: { $0.id == id })?.state == .queued
-                else { return }
-                self.start(id)
-            }
+            scheduleWake(id, after: delay)
         } else {
             session.getAllTasks { tasks in
                 for task in tasks where ids.contains(task.taskIdentifier) { task.cancel() }
@@ -513,6 +562,103 @@ final class DownloadEngine: NSObject, ObservableObject {
             persist()
             notify(title: "فشل التنزيل", body: item.name)
         }
+    }
+
+    private func scheduleWake(_ id: UUID, after delay: TimeInterval) {
+        let generation = (wakeGeneration[id] ?? 0) + 1
+        wakeGeneration[id] = generation
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, self.wakeGeneration[id] == generation,
+                  self.items.first(where: { $0.id == id })?.state == .queued
+            else { return }
+            self.start(id)
+        }
+    }
+
+    /// Connectivity is back: restart everything waiting on it, now.
+    /// Items resume from resumeData / finished segments, so no byte
+    /// already fetched is fetched again (segment partials included).
+    private func resumeWaitingForNetwork() {
+        for item in items where item.state == .queued {
+            wakeGeneration[item.id, default: 0] += 1  // kill stale timers
+            update(item.id) { $0.retryCount = 0 }
+            start(item.id)
+        }
+    }
+
+    // MARK: - Live Activity (Dynamic Island) — deliberately light
+    //
+    // Rafi's condition: no weakening the phone, no heat. So updates
+    // are throttled hard: at most one every 5 seconds AND only when
+    // the whole-percent actually changed. No timers, no polling —
+    // piggybacks on progress callbacks that already exist (already
+    // throttled to 4 Hz for the UI). ActivityKit itself is rendered
+    // by the system, not by our process.
+
+    private func activityState() -> DownloadActivityAttributes.ContentState {
+        let active = items.filter { $0.state == .downloading || $0.state == .queued }
+        let current = active.first
+        let received = active.reduce(Int64(0)) { $0 + $1.bytesReceived }
+        let total = active.reduce(Int64(0)) { $0 + max(0, $1.totalBytes) }
+        let speed = active.reduce(0.0) { $0 + (speeds[$1.id] ?? 0) }
+        return DownloadActivityAttributes.ContentState(
+            progress: total > 0 ? min(1, Double(received) / Double(total)) : 0,
+            currentName: current?.name ?? "",
+            activeCount: active.count,
+            bytesText: total > 0
+                ? "\(ByteFormat.string(received)) / \(ByteFormat.string(total))"
+                : ByteFormat.string(received),
+            speedText: speed > 1024 ? "\(ByteFormat.string(Int64(speed)))/ث" : "",
+            waitingForNetwork: current?.errorMessage == "ينتظر رجوع النت…")
+    }
+
+    private func startLiveActivityIfNeeded() {
+        guard liveActivity == nil,
+              ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        if let existing = Activity<DownloadActivityAttributes>.activities.first {
+            liveActivity = existing
+            refreshLiveActivity(force: true)
+            return
+        }
+        // Starting requires foreground (same rule as uploads).
+        guard UIApplication.shared.applicationState == .active else { return }
+        let content = ActivityContent(state: activityState(),
+                                      staleDate: Date().addingTimeInterval(120))
+        liveActivity = try? Activity.request(
+            attributes: DownloadActivityAttributes(), content: content,
+            pushType: nil)
+        lastActivityUpdate = Date()
+        lastActivityPercent = Int(activityState().progress * 100)
+    }
+
+    private func refreshLiveActivity(force: Bool = false) {
+        guard let activity = liveActivity else {
+            if activeCount > 0 { startLiveActivityIfNeeded() }
+            return
+        }
+        if activeCount == 0 {
+            liveActivity = nil
+            lastActivityPercent = -1
+            let content = ActivityContent(state: activityState(), staleDate: nil)
+            Task {
+                await activity.end(
+                    content,
+                    dismissalPolicy: .after(Date().addingTimeInterval(4)))
+            }
+            return
+        }
+        let state = activityState()
+        let percent = Int(state.progress * 100)
+        guard force
+            || (percent != lastActivityPercent
+                && Date().timeIntervalSince(lastActivityUpdate) >= 5)
+        else { return }
+        lastActivityUpdate = Date()
+        lastActivityPercent = percent
+        let content = ActivityContent(
+            state: state, staleDate: Date().addingTimeInterval(120))
+        Task { await activity.update(content) }
     }
 
     /// Streaming SHA-256 (flat memory even for multi-GB files) so
@@ -670,6 +816,7 @@ extension DownloadEngine: URLSessionDownloadDelegate {
                 }
             }
             self.sampleSpeed(parsed.itemID)
+            self.refreshLiveActivity()
         }
     }
 
@@ -791,11 +938,20 @@ extension DownloadEngine: URLSessionDownloadDelegate {
             if nsError.code == NSURLErrorCancelled {
                 return   // pause/cancel already handled by the caller
             }
-            if parsed.segment == -1, let resume {
-                self.update(parsed.itemID) { $0.resumeData = resume }
+            if let resume {
+                if parsed.segment == -1 {
+                    self.update(parsed.itemID) { $0.resumeData = resume }
+                } else {
+                    self.update(parsed.itemID) { item in
+                        if item.segments.indices.contains(parsed.segment) {
+                            item.segments[parsed.segment].resumeData = resume
+                        }
+                    }
+                }
             }
             self.fail(parsed.itemID,
-                      message: APIClient.friendly(error), retryable: true)
+                      message: APIClient.friendly(error), retryable: true,
+                      network: Self.isNetworkError(error))
         }
     }
 

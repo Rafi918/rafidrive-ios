@@ -15,6 +15,19 @@ final class NetworkMonitor {
     private(set) var hasReceivedPath = false
     /// Called (on the monitor queue) whenever connectivity changes.
     var onChange: (() -> Void)?
+    /// Additional observers (download engine wakes on reconnect).
+    /// NWPathMonitor callbacks only — no polling, no idle CPU.
+    private var observers: [(Bool) -> Void] = []
+    private let observersLock = NSLock()
+
+    func addObserver(_ observer: @escaping (Bool) -> Void) {
+        observersLock.lock(); observers.append(observer); observersLock.unlock()
+    }
+
+    private func notifyObservers() {
+        observersLock.lock(); let current = observers; observersLock.unlock()
+        for observer in current { observer(isOnline) }
+    }
 
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
@@ -23,6 +36,7 @@ final class NetworkMonitor {
             self.isOnline = path.status == .satisfied
             self.hasReceivedPath = true
             self.onChange?()
+            self.notifyObservers()
         }
         monitor.start(queue: queue)
     }
@@ -37,5 +51,6 @@ final class NetworkMonitor {
         isOnline = path.status == .satisfied
         hasReceivedPath = true
         onChange?()
+        notifyObservers()
     }
 }

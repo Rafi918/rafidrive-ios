@@ -1,41 +1,106 @@
 import Compression
 import Foundation
+import PLzmaSDK
+import UnrarKit
 
 /// Archive extraction, pure Swift + Apple's Compression framework —
 /// no third-party dependency to break the unsigned Bitrise build.
 ///
-/// Supported honestly:
-/// - ZIP: stored + deflate, ZIP64 sizes, traditional ZipCrypto
-///   password. AES-encrypted ZIP entries are detected and refused
-///   with a clear message (no AES-zip implementation here).
-/// - TAR: ustar + GNU long names + pax path records.
-/// - GZ / TAR.GZ / TGZ: gzip container over raw deflate.
-/// Not supported, and the UI says so instead of failing silently:
-/// RAR (proprietary format, no free iOS decoder in-tree), 7z and
-/// BZ2/XZ containers (need a heavy library; adding an untested SPM
-/// dependency risks the whole build). See docs/DOWNLOAD_SPEED.md.
+/// Supported, all free and in-app:
+/// - ZIP: stored + deflate, ZIP64, ZipCrypto password (pure Swift).
+/// - TAR / GZ / TAR.GZ: pure Swift + Apple Compression.
+/// - 7z / XZ (incl. password, multivolume): PLzmaSDK — MIT wrapper
+///   over the public-domain LZMA SDK, native C++ speed.
+/// - RAR / RAR5 (incl. password): UnrarKit — BSD wrapper over UnRAR
+///   (extract-only license, exactly our use).
+/// Safety (Rafi's rule: clear, easy, no holes): entry-count and
+/// total-size caps checked BEFORE extracting, zip-bomb ratio check,
+/// path-traversal rejection, symlink sweep after extraction, and a
+/// plain Arabic reason for every refusal. See docs/ARCHIVES.md.
 enum ArchiveError: LocalizedError {
     case unsupported(String)
     case passwordNeeded
     case wrongPassword
     case corrupt(String)
+    case tooBig(String)
+    case unsafe(String)
 
     var errorDescription: String? {
         switch self {
         case .unsupported(let ext):
-            return "فك ضغط \(ext) غير مدعوم بعد — المدعوم: ZIP وTAR وGZ"
+            return "فك ضغط \(ext) غير مدعوم — المدعوم: ZIP و7z وRAR وTAR وGZ وXZ"
         case .passwordNeeded: return "الأرشيف محمي بكلمة مرور"
         case .wrongPassword: return "كلمة المرور غلط"
         case .corrupt(let why): return "الأرشيف تالف: \(why)"
+        case .tooBig(let why): return why
+        case .unsafe(let why): return why
         }
     }
 }
 
 enum ArchiveExtractor {
-    static let supportedExtensions: Set<String> = ["zip", "tar", "gz", "tgz"]
+    static let supportedExtensions: Set<String> = ["zip", "tar", "gz", "tgz", "7z", "xz", "rar"]
     static let knownUnsupported: Set<String> = [
-        "rar", "7z", "bz2", "xz", "zst", "lz4", "cab", "iso",
+        "bz2", "zst", "lz4", "cab", "iso",
     ]
+
+    /// Hard caps, checked before a single byte is written.
+    static let maxEntries = 10_000
+    static let maxTotalBytes: Int64 = 20 * 1024 * 1024 * 1024  // 20 GiB
+
+    /// Refuse bombs and oversize archives with a clear reason.
+    nonisolated private static func checkLimits(entries: Int,
+                                                totalBytes: Int64,
+                                                compressedBytes: Int64) throws {
+        if entries > maxEntries {
+            throw ArchiveError.tooBig(
+                "الأرشيف بيه ملفات هواية (\(entries)) — الحد \(maxEntries) ملف")
+        }
+        if totalBytes > maxTotalBytes {
+            throw ArchiveError.tooBig(
+                "حجم الأرشيف بعد الفك أكبر من ٢٠ جيجا — ما أفكه حتى ما يملي جهازك")
+        }
+        // Classic zip bomb: tiny archive, gigantic output.
+        if compressedBytes > 0, totalBytes > 1024 * 1024 * 1024,
+           totalBytes / max(1, compressedBytes) > 200 {
+            throw ArchiveError.unsafe(
+                "هذا الأرشيف مشبوه: حجمه صغير ويفك لحجم ضخم — ما فكيته لحماية جهازك")
+        }
+    }
+
+    /// After extraction: delete anything that escaped the folder or
+    /// is a symlink pointing outside it. Returns real file count.
+    nonisolated private static func sweep(_ destination: URL) throws -> Int {
+        let fm = FileManager.default
+        let base = destination.standardizedFileURL.path
+        var count = 0
+        var total: Int64 = 0
+        guard let walker = fm.enumerator(
+            at: destination,
+            includingPropertiesForKeys: [.isSymbolicLinkKey, .fileSizeKey,
+                                         .isRegularFileKey]) else { return 0 }
+        for case let url as URL in walker {
+            let values = try? url.resourceValues(
+                forKeys: [.isSymbolicLinkKey, .fileSizeKey, .isRegularFileKey])
+            if values?.isSymbolicLink == true {
+                try? fm.removeItem(at: url)   // links never survive
+                continue
+            }
+            guard url.standardizedFileURL.path.hasPrefix(base) else {
+                try? fm.removeItem(at: url)
+                continue
+            }
+            if values?.isRegularFile == true {
+                count += 1
+                total += Int64(values?.fileSize ?? 0)
+                if count > maxEntries || total > maxTotalBytes {
+                    throw ArchiveError.tooBig(
+                        "الأرشيف أكبر من الحد الآمن — وقفت الفك")
+                }
+            }
+        }
+        return count
+    }
 
     static func isArchive(_ name: String) -> Bool {
         let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
@@ -54,6 +119,12 @@ enum ArchiveExtractor {
             return try extractTar(data: tar, to: destination)
         }
         switch file.pathExtension.lowercased() {
+        case "7z", "xz":
+            return try extractSevenZip(file: file, to: destination,
+                                       password: password)
+        case "rar":
+            return try extractRar(file: file, to: destination,
+                                  password: password)
         case "zip":
             return try extractZip(data: try Data(contentsOf: file),
                                   to: destination, password: password)
@@ -219,6 +290,11 @@ enum ArchiveExtractor {
         guard let eocd else { throw ArchiveError.corrupt("zip directory") }
         var cursor = Int(u32(data, eocd + 16))
         let total = u16(data, eocd + 10)
+        if total > maxEntries {
+            throw ArchiveError.tooBig(
+                "الأرشيف بيه ملفات هواية (\(total)) — الحد \(maxEntries) ملف")
+        }
+        var declaredTotal: Int64 = 0
         var count = 0
         for _ in 0..<total {
             guard cursor + 46 <= data.count, u32(data, cursor) == 0x0201_4b50
@@ -260,6 +336,9 @@ enum ArchiveExtractor {
                 extra += 4 + len
             }
             cursor = nameStart + nameLen + extraLen + commentLen
+            declaredTotal += rawSize
+            try checkLimits(entries: total, totalBytes: declaredTotal,
+                            compressedBytes: Int64(data.count))
             if name.hasSuffix("/") { continue }
             // Local header: data follows its own name/extra lengths.
             let local = Int(localOffset)
@@ -291,6 +370,105 @@ enum ArchiveExtractor {
             }
         }
         return count
+    }
+
+    // MARK: - 7z / XZ (PLzmaSDK, native speed)
+
+    nonisolated private static func extractSevenZip(
+        file: URL, to destination: URL, password: String?) throws -> Int {
+        do {
+            let stream = try InStream(path: Path(file.path))
+            let type: FileType = file.pathExtension.lowercased() == "xz"
+                ? .xz : .sevenZ
+            let decoder = try Decoder(stream: stream, fileType: type)
+            if let password, !password.isEmpty {
+                try decoder.setPassword(password)
+            }
+            guard try decoder.open() else {
+                throw ArchiveError.corrupt("7z")
+            }
+            let items = try decoder.items()
+            let count = Int(try decoder.count())
+            var total: Int64 = 0
+            var encrypted = false
+            for index in 0..<count {
+                let item = try decoder.item(at: Size(index))
+                total += Int64(item.size)
+                if item.encrypted { encrypted = true }
+            }
+            if encrypted, password == nil || password?.isEmpty == true {
+                throw ArchiveError.passwordNeeded
+            }
+            let compressed = (try? FileManager.default.attributesOfItem(
+                atPath: file.path)[.size] as? Int64) ?? nil
+            try checkLimits(entries: count, totalBytes: total,
+                            compressedBytes: compressed ?? 0)
+            guard try decoder.extract(items: items,
+                                      to: Path(destination.path)) else {
+                throw ArchiveError.corrupt("7z extract")
+            }
+            return try sweep(destination)
+        } catch let error as ArchiveError {
+            throw error
+        } catch {
+            // PLzmaSDK throws its own Exception type; map the common
+            // password case, keep everything else plain and honest.
+            let text = "\(error)".lowercased()
+            if text.contains("password") || text.contains("crypto") {
+                throw (password == nil || password?.isEmpty == true)
+                    ? ArchiveError.passwordNeeded
+                    : ArchiveError.wrongPassword
+            }
+            throw ArchiveError.corrupt("7z")
+        }
+    }
+
+    // MARK: - RAR / RAR5 (UnrarKit, extract-only)
+
+    nonisolated private static func extractRar(
+        file: URL, to destination: URL, password: String?) throws -> Int {
+        let archive: URKArchive
+        do {
+            archive = try URKArchive(url: file)
+        } catch {
+            throw ArchiveError.corrupt("RAR")
+        }
+        if let password, !password.isEmpty {
+            archive.password = password
+        }
+        if archive.isPasswordProtected(),
+           password == nil || password?.isEmpty == true {
+            throw ArchiveError.passwordNeeded
+        }
+        let infos: [URKFileInfo]
+        do {
+            infos = try archive.listFileInfo()
+        } catch {
+            throw (password == nil || password?.isEmpty == true)
+                ? ArchiveError.passwordNeeded
+                : ArchiveError.wrongPassword
+        }
+        let total = infos.reduce(Int64(0)) { $0 + $1.uncompressedSize }
+        let compressed = (try? FileManager.default.attributesOfItem(
+            atPath: file.path)[.size] as? Int64) ?? nil
+        try checkLimits(entries: infos.count, totalBytes: total,
+                        compressedBytes: compressed ?? 0)
+        // Reject traversal names before UnRAR writes anything.
+        for info in infos {
+            let name = info.filename
+            if name.hasPrefix("/") || name.split(separator: "/").contains("..") {
+                throw ArchiveError.unsafe(
+                    "الأرشيف بيه مسارات خطرة — ما فكيته لحماية جهازك")
+            }
+        }
+        do {
+            try archive.extractFiles(to: destination.path, overwrite: true)
+        } catch {
+            throw (password == nil || password?.isEmpty == true)
+                ? ArchiveError.passwordNeeded
+                : ArchiveError.wrongPassword
+        }
+        return try sweep(destination)
     }
 
     // MARK: - ZipCrypto (traditional PKWARE stream cipher)

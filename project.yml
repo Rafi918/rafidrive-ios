@@ -44,6 +44,19 @@ settings:
     # DEVELOPMENT_TEAM is intentionally unset: pick your free Personal Team
     # in Xcode (Signing & Capabilities) for all three targets.
 
+# Archive engines, pinned to exact revisions (never floating):
+# - PLzmaSDK (MIT wrapper + public-domain LZMA SDK): 7z/xz, password,
+#   native C++ speed. Static product: nothing to embed/sign.
+# - UnrarKit (BSD wrapper; UnRAR license = extract-only, which is
+#   exactly our use): RAR4/RAR5, password.
+packages:
+  PLzmaSDK:
+    url: https://github.com/OlehKulykov/PLzmaSDK.git
+    revision: 85e47662833ef0e368ba5323becd32d3427aa0c9
+  UnrarKit:
+    url: https://github.com/abbeycode/UnrarKit.git
+    revision: 20b280e062395b559097e734d3af3500e5b78da9
+
 targets:
   RafiDriveUploader:
     type: application
@@ -70,6 +83,9 @@ targets:
         embed: true
       - target: WidgetExtension
         embed: true
+      - package: PLzmaSDK
+        product: PLzmaSDK-Static
+      - package: UnrarKit
 
   ShareExtension:
     type: app-extension

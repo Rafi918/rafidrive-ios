@@ -37,8 +37,15 @@ struct DownloadView: View {
                                     DownloadRow(item: item)
                                         .environmentObject(engine)
                                         .environmentObject(downloads)
+                                        .transition(.asymmetric(
+                                            insertion: .move(edge: .top)
+                                                .combined(with: .opacity),
+                                            removal: .opacity))
                                 }
                             }
+                            .animation(.spring(response: 0.45,
+                                               dampingFraction: 0.85),
+                                       value: downloads.items.map(\.id))
                         } else {
                             emptyState
                         }
@@ -318,6 +325,7 @@ struct DownloadRow: View {
     @State private var extractMessage: String?
     @State private var askPassword = false
     @State private var archivePassword = ""
+    @State private var extracting = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -368,7 +376,13 @@ struct DownloadRow: View {
                         ProgressView().tint(Color.rafiAccent)
                     }
                 }
-                if let error = item.errorMessage,
+                if item.state == .queued,
+                   item.errorMessage == "ينتظر رجوع النت…" {
+                    Label("ينتظر رجوع النت — يكمل وحده من نفس النقطة",
+                          systemImage: "wifi.slash")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.orange)
+                } else if let error = item.errorMessage,
                    item.state == .failed || item.state == .queued {
                     Text(error)
                         .font(.caption2)
@@ -420,9 +434,11 @@ struct DownloadRow: View {
                         }
                     }
                     if ArchiveExtractor.isArchive(item.name) {
-                        Button("فك الضغط", systemImage: "archivebox.fill") {
+                        Button(extracting ? "دا يفك الضغط…" : "فك الضغط",
+                               systemImage: "archivebox.fill") {
                             extract(password: nil)
                         }
+                        .disabled(extracting)
                     }
                     Button("حفظ بمكتبتي", systemImage: "tray.and.arrow.up.fill") {
                         Task {
@@ -465,7 +481,8 @@ struct DownloadRow: View {
     }
 
     private func extract(password: String?) {
-        guard let url = item.localURL else { return }
+        guard let url = item.localURL, !extracting else { return }
+        extracting = true
         let folder = DownloadEngine.filesDirectory.appendingPathComponent(
             URL(fileURLWithPath: item.name).deletingPathExtension()
                 .lastPathComponent + " (مفكوك)", isDirectory: true)
@@ -474,13 +491,18 @@ struct DownloadRow: View {
                 let count = try ArchiveExtractor.extract(
                     file: url, to: folder, password: password)
                 await MainActor.run {
+                    extracting = false
                     extractMessage =
                         "انفك \(count) ملف — تلكاه بتطبيق الملفات ← RafiDrive ← Downloads"
                 }
             } catch ArchiveError.passwordNeeded {
-                await MainActor.run { askPassword = true }
+                await MainActor.run {
+                    extracting = false
+                    askPassword = true
+                }
             } catch {
                 await MainActor.run {
+                    extracting = false
                     extractMessage = (error as? LocalizedError)?
                         .errorDescription ?? "فشل فك الضغط"
                 }
