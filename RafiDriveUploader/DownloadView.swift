@@ -574,6 +574,29 @@ enum DownloadBrowser {
         + "Mobile/15E148 Safari/604.1"
 }
 
+/// A download the user tapped but has not confirmed yet — Safari
+/// style: name (+ size when the server tells us) first, download
+/// only after «تنزيل». Nothing starts before the confirmation.
+struct PendingDownload: Identifiable {
+    let id = UUID()
+    let urls: [URL]
+    let name: String
+
+    var title: String {
+        urls.count > 1 ? "تريد تنزّل \(urls.count) ملفات؟"
+                       : "تريد تنزّل هذا الملف؟"
+    }
+    var message: String {
+        if urls.count > 1 {
+            let names = urls.prefix(5).map { DownloadEngine.fileName(from: $0) }
+            var text = names.joined(separator: "\n")
+            if urls.count > 5 { text += "\nوغيرها…" }
+            return text
+        }
+        return name
+    }
+}
+
 struct BrowserSheet: View {
     @EnvironmentObject private var downloads: DownloadEngine
     @Environment(\.dismiss) private var dismiss
@@ -581,6 +604,16 @@ struct BrowserSheet: View {
     @StateObject private var model = BrowserModel()
     @State private var showLinks = false
     @State private var startedCount = 0
+    @State private var pending: PendingDownload?
+    @State private var showConfirm = false
+    /// Picked in the links sheet; confirmed after that sheet closes
+    /// so the alert never fights the sheet presentation.
+    @State private var queuedURLs: [URL] = []
+    // Probe results live outside `pending` so updating them never
+    // re-presents the alert mid-read.
+    @State private var probeName: String?
+    @State private var probeSize: Int64?
+    @State private var isProbing = false
 
     var body: some View {
         NavigationStack {
@@ -622,16 +655,28 @@ struct BrowserSheet: View {
                     }
                 }
             }
-            .sheet(isPresented: $showLinks) {
+            .sheet(isPresented: $showLinks, onDismiss: {
+                guard !queuedURLs.isEmpty else { return }
+                let urls = queuedURLs
+                queuedURLs = []
+                requestDownload(urls)
+            }) {
                 LinksSheet(links: model.links, onPick: { link in
-                    startDownload(link.url)
+                    queuedURLs = [link.url]
                 }, onPickAll: { links in
-                    for link in links { startDownload(link.url) }
+                    queuedURLs = links.map(\.url)
                 })
+            }
+            .alert(pending?.title ?? "تريد تنزّل هذا الملف؟",
+                   isPresented: $showConfirm, presenting: pending) { item in
+                Button("تنزيل") { confirmDownload(item) }
+                Button("إلغاء", role: .cancel) { pending = nil }
+            } message: { item in
+                Text(confirmMessage(item))
             }
             .sensoryFeedback(.success, trigger: startedCount)
             .onAppear {
-                model.onDownload = { url in startDownload(url) }
+                model.onDownload = { url in requestDownload([url]) }
                 model.load(initialURL)
             }
         }
@@ -650,7 +695,7 @@ struct BrowserSheet: View {
                 .environment(\.layoutDirection, .leftToRight)
             if let current = model.currentURL {
                 Button {
-                    startDownload(current)
+                    requestDownload([current])
                 } label: {
                     Image(systemName: "arrow.down.circle.fill")
                         .font(.title3)
@@ -667,15 +712,79 @@ struct BrowserSheet: View {
         .padding(.vertical, 8)
     }
 
-    /// Hand the URL to the background engine with the browser's
-    /// cookies + UA, so logged-in / gated links keep working after
-    /// leaving. Then the user can close everything — it finishes alone.
-    private func startDownload(_ url: URL) {
+    /// Every browser/list download path lands here first: show the
+    /// Safari-style confirmation (name, size when known) and start
+    /// nothing until the user taps «تنزيل».
+    private func requestDownload(_ urls: [URL]) {
+        guard let first = urls.first else { return }
+        let item = PendingDownload(
+            urls: urls, name: DownloadEngine.fileName(from: first))
+        pending = item
+        probeName = nil
+        probeSize = nil
+        isProbing = urls.count == 1
+        showConfirm = true
+        guard urls.count == 1 else { return }
+        let id = item.id
         Task {
-            let headers = await model.headers(for: url)
-            downloads.enqueue(url: url, headers: headers)
-            startedCount += 1
+            let headers = await model.headers(for: first)
+            let info = await Self.probe(first, headers: headers)
+            guard pending?.id == id else { return }
+            isProbing = false
+            if let name = info.name, !name.isEmpty { probeName = name }
+            probeSize = info.size
         }
+    }
+
+    private func confirmMessage(_ item: PendingDownload) -> String {
+        guard item.urls.count == 1 else { return item.message }
+        let name = probeName ?? item.name
+        if let probeSize, probeSize > 0 {
+            return "\(name)\n\(ByteFormat.string(probeSize))"
+        }
+        return isProbing ? "\(name)\nدا أفحص الحجم…" : name
+    }
+
+    private func confirmDownload(_ item: PendingDownload) {
+        pending = nil
+        for url in item.urls {
+            Task {
+                let headers = await model.headers(for: url)
+                downloads.enqueue(
+                    url: url,
+                    suggestedName: item.urls.count == 1
+                        ? (probeName ?? item.name) : nil,
+                    headers: headers)
+                startedCount += 1
+            }
+        }
+    }
+
+    /// HEAD only — asks the server for name/size, downloads nothing.
+    /// Any failure just means the dialog shows the name alone.
+    private static func probe(_ url: URL, headers: [String: String])
+        async -> (name: String?, size: Int64?) {
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.httpMethod = "HEAD"
+        for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        guard let (_, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<400).contains(http.statusCode) else { return (nil, nil) }
+        var name: String?
+        if let disposition = http.value(forHTTPHeaderField: "Content-Disposition") {
+            let marker = disposition.contains("filename*=") ? "filename*=" : "filename="
+            if let range = disposition.range(of: marker) {
+                var raw = String(disposition[range.upperBound...])
+                    .split(separator: ";").first.map(String.init) ?? ""
+                if let tick = raw.range(of: "''") { raw = String(raw[tick.upperBound...]) }
+                name = raw.trimmingCharacters(
+                    in: CharacterSet(charactersIn: "\"' ")).removingPercentEncoding
+            }
+        }
+        let length = http.value(forHTTPHeaderField: "Content-Length")
+            .flatMap(Int64.init)
+        return (name, length ?? (http.expectedContentLength > 0
+                                 ? http.expectedContentLength : nil))
     }
 }
 
