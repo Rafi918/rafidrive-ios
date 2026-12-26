@@ -91,7 +91,9 @@ final class DownloadEngine: NSObject, ObservableObject {
     private var lastProgressPublish = Date.distantPast
     private var probing: Set<UUID> = []
 
-    static var downloadsDirectory: URL {
+    // nonisolated: pure FileManager paths, read from DownloadItem
+    // (nonisolated) and delegate contexts. FileManager is thread-safe.
+    nonisolated static var downloadsDirectory: URL {
         let documents = FileManager.default.urls(for: .documentDirectory,
                                                  in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -99,7 +101,7 @@ final class DownloadEngine: NSObject, ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
-    static var filesDirectory: URL {
+    nonisolated static var filesDirectory: URL {
         let dir = downloadsDirectory.appendingPathComponent("files", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
@@ -468,14 +470,14 @@ final class DownloadEngine: NSObject, ObservableObject {
         return candidate
     }
 
-    static func sanitized(_ name: String) -> String {
+    nonisolated static func sanitized(_ name: String) -> String {
         let bad = CharacterSet(charactersIn: "/\\:?%*|\"<>")
         let cleaned = name.components(separatedBy: bad).joined(separator: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? "ملف" : String(cleaned.prefix(180))
     }
 
-    static func fileName(from url: URL) -> String {
+    nonisolated static func fileName(from url: URL) -> String {
         let last = url.lastPathComponent.removingPercentEncoding
             ?? url.lastPathComponent
         if !last.isEmpty, last != "/" { return sanitized(last) }
