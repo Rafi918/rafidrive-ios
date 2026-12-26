@@ -455,7 +455,10 @@ enum ArchiveExtractor {
                         compressedBytes: compressed ?? 0)
         // Reject traversal names before UnRAR writes anything.
         for info in infos {
-            let name = info.filename
+            guard let name = info.filename, !name.isEmpty else {
+                throw ArchiveError.unsafe(
+                    "الأرشيف بيه ملف بلا اسم — ما فكيته لحماية جهازك")
+            }
             if name.hasPrefix("/") || name.split(separator: "/").contains("..") {
                 throw ArchiveError.unsafe(
                     "الأرشيف بيه مسارات خطرة — ما فكيته لحماية جهازك")
