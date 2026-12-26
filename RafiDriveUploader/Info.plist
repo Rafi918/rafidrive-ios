@@ -6,6 +6,10 @@
 	<string>ar</string>
 	<key>CFBundleDisplayName</key>
 	<string>RafiDrive</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>

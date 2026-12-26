@@ -33,6 +33,7 @@ final class ShareModel: ObservableObject {
     @Published var isStarting = false
     @Published var folder: String = KeychainStore.folder
     @Published var importError: String?
+    @Published var sharedURLs: [URL] = []
     var extensionContext: NSExtensionContext?
     private var cancelled = false
 
@@ -44,6 +45,13 @@ final class ShareModel: ObservableObject {
         guard let inputItems = context?.inputItems as? [NSExtensionItem] else { return }
         let providers = inputItems.flatMap { $0.attachments ?? [] }
         for provider in providers {
+            // A shared web link (Safari → Share) is a download, not
+            // an upload: collect it for the pending-downloads file.
+            if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
+               !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                if let url = await loadURL(provider) { sharedURLs.append(url) }
+                continue
+            }
             if cancelled { return }
             let result = await importProvider(provider)
             if let item = result.item {
@@ -52,6 +60,31 @@ final class ShareModel: ObservableObject {
                 importError = message
             }
         }
+    }
+
+    private func loadURL(_ provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.url.identifier) { item, _ in
+                if let url = item as? URL {
+                    continuation.resume(returning: url)
+                } else if let data = item as? Data,
+                          let text = String(data: data, encoding: .utf8) {
+                    continuation.resume(returning: URL(string: text))
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    /// Save shared links where the app drains them into the
+    /// background download engine on next foreground.
+    func downloadShared() {
+        let file = SharedConstants.pendingDownloadURLs
+        var existing = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        for url in sharedURLs { existing += url.absoluteString + "\n" }
+        try? existing.write(to: file, atomically: true, encoding: .utf8)
+        finish()
     }
 
     /// Copy one attachment into the shared inbox. The temporary URL from
@@ -155,6 +188,14 @@ struct ShareView: View {
 
             if model.isLoading {
                 ProgressView("يجهّز الملفات…")
+            } else if !model.sharedURLs.isEmpty && model.items.isEmpty {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 44))
+                    .foregroundStyle(LinearGradient.rafiGradient)
+                Text(model.sharedURLs.first?.host ?? "رابط")
+                    .font(.headline).lineLimit(1)
+                Text("ينزّل بالخلفية من تفتح RafiDrive")
+                    .font(.footnote).foregroundStyle(.secondary)
             } else if model.items.isEmpty {
                 Text("لا ملفات صالحة")
                     .font(.headline)
@@ -188,18 +229,29 @@ struct ShareView: View {
                 Button("إلغاء") { model.cancel() }
                     .buttonStyle(.bordered)
                     .frame(maxWidth: .infinity)
-                Button {
-                    model.upload()
-                } label: {
-                    if model.isStarting {
-                        ProgressView()
-                    } else {
-                        Label("رفع", systemImage: "arrow.up")
+                if !model.sharedURLs.isEmpty && model.items.isEmpty {
+                    Button {
+                        model.downloadShared()
+                    } label: {
+                        Label("نزّل بالخلفية", systemImage: "arrow.down")
                     }
+                    .buttonStyle(.borderedProminent)
+                    .frame(maxWidth: .infinity)
+                    .disabled(model.isLoading)
+                } else {
+                    Button {
+                        model.upload()
+                    } label: {
+                        if model.isStarting {
+                            ProgressView()
+                        } else {
+                            Label("رفع", systemImage: "arrow.up")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .frame(maxWidth: .infinity)
+                    .disabled(model.items.isEmpty || model.isLoading || model.isStarting)
                 }
-                .buttonStyle(.borderedProminent)
-                .frame(maxWidth: .infinity)
-                .disabled(model.items.isEmpty || model.isLoading || model.isStarting)
             }
         }
         .padding(24)

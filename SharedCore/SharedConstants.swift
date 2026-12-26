@@ -61,6 +61,13 @@ enum SharedConstants {
         return url
     }
 
+    /// URLs shared from Safari/other apps via the Share Extension,
+    /// waiting for the app to enqueue them as background downloads.
+    /// One URL per line; the app drains and clears it on foreground.
+    static var pendingDownloadURLs: URL {
+        storageBaseURL.appendingPathComponent("pending-download-urls.txt")
+    }
+
     static var sharedDefaults: UserDefaults? {
         hasAppGroup ? UserDefaults(suiteName: appGroupID) : .standard
     }

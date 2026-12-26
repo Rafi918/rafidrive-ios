@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import UserNotifications
 
@@ -60,6 +61,7 @@ struct DownloadItem: Codable, Identifiable, Equatable {
     var headers: [String: String] = [:]  // cookies/UA captured from browser
     var retryCount = 0
     var errorMessage: String?
+    var sha256: String?
     var createdAt = Date()
 
     var isSegmented: Bool { !segments.isEmpty }
@@ -81,6 +83,8 @@ final class DownloadEngine: NSObject, ObservableObject {
     @Published private(set) var items: [DownloadItem] = []
     @Published private(set) var speeds: [UUID: Double] = [:]
     @Published private(set) var completionTick = 0
+    /// Saved links Rafi reuses (download pages he returns to).
+    @Published private(set) var favorites: [String] = []
 
     var backgroundCompletionHandler: (() -> Void)?
 
@@ -134,7 +138,9 @@ final class DownloadEngine: NSObject, ObservableObject {
         config.timeoutIntervalForResource = 7 * 24 * 3600
         session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         items = load()
+        favorites = loadFavorites()
         reattach()
+        drainSharedURLs()
     }
 
     // MARK: - Public API
@@ -201,6 +207,53 @@ final class DownloadEngine: NSObject, ObservableObject {
         items.removeAll { $0.id == id }
         speeds[id] = nil
         persist()
+    }
+
+    // MARK: - Favorites + shared URLs
+
+    func toggleFavorite(_ urlString: String) {
+        if favorites.contains(urlString) {
+            favorites.removeAll { $0 == urlString }
+        } else {
+            favorites.insert(urlString, at: 0)
+        }
+        persistFavorites()
+    }
+
+    func isFavorite(_ urlString: String) -> Bool { favorites.contains(urlString) }
+
+    private var favoritesURL: URL {
+        Self.downloadsDirectory.appendingPathComponent("favorites.json")
+    }
+    private func loadFavorites() -> [String] {
+        guard let data = try? Data(contentsOf: favoritesURL),
+              let decoded = try? JSONDecoder().decode([String].self, from: data)
+        else { return [] }
+        return decoded
+    }
+    private func persistFavorites() {
+        if let data = try? JSONEncoder().encode(favorites) {
+            try? data.write(to: favoritesURL, options: .atomic)
+        }
+    }
+
+    /// Enqueue URLs the Share Extension saved (Safari → Share →
+    /// RafiDrive). Runs on launch and every foreground; without an
+    /// App Group the extension writes to its own sandbox and this
+    /// simply finds nothing — never an error.
+    func drainSharedURLs() {
+        let file = SharedConstants.pendingDownloadURLs
+        guard let text = try? String(contentsOf: file, encoding: .utf8),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return }
+        try? FileManager.default.removeItem(at: file)
+        for line in text.split(whereSeparator: \.isNewline) {
+            let raw = line.trimmingCharacters(in: .whitespaces)
+            if let url = URL(string: raw),
+               url.scheme == "http" || url.scheme == "https" {
+                enqueue(url: url)
+            }
+        }
     }
 
     func clearDone() {
@@ -417,6 +470,15 @@ final class DownloadEngine: NSObject, ObservableObject {
         persist()
         if let item = items.first(where: { $0.id == id }) {
             notify(title: "اكتمل التنزيل", body: item.name)
+            if let url = item.localURL {
+                Task.detached(priority: .utility) { [weak self] in
+                    let hash = Self.sha256(of: url)
+                    await MainActor.run {
+                        self?.update(id) { $0.sha256 = hash }
+                        self?.persist()
+                    }
+                }
+            }
         }
     }
 
@@ -451,6 +513,19 @@ final class DownloadEngine: NSObject, ObservableObject {
             persist()
             notify(title: "فشل التنزيل", body: item.name)
         }
+    }
+
+    /// Streaming SHA-256 (flat memory even for multi-GB files) so
+    /// Rafi can verify a download against a published checksum.
+    nonisolated static func sha256(of url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try? handle.read(upToCount: 4 * 1024 * 1024),
+              !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: - Helpers

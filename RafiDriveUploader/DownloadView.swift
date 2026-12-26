@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 import UIKit
 import WebKit
@@ -13,6 +14,7 @@ struct DownloadView: View {
     @State private var browserURL: URL?
     @State private var showBrowser = false
     @State private var message: String?
+    @State private var clipboardLink: String?
 
     var body: some View {
         NavigationStack {
@@ -21,7 +23,13 @@ struct DownloadView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         header
+                        if let clipboardLink, clipboardLink != linkText {
+                            clipboardChip(clipboardLink)
+                        }
                         linkCard
+                        if !downloads.favorites.isEmpty {
+                            favoritesRow
+                        }
                         if !downloads.items.isEmpty {
                             listHeader
                             LazyVStack(spacing: 10) {
@@ -55,6 +63,7 @@ struct DownloadView: View {
                 Text(message ?? "")
             }
             .sensoryFeedback(.success, trigger: downloads.completionTick)
+            .onAppear { checkClipboard() }
         }
     }
 
@@ -125,6 +134,17 @@ struct DownloadView: View {
                 }
                 .secondaryButton()
             }
+            if let url = normalizedURL() {
+                Button {
+                    downloads.toggleFavorite(url.absoluteString)
+                } label: {
+                    Label(downloads.isFavorite(url.absoluteString)
+                          ? "بالمفضلة" : "ضيف للمفضلة",
+                          systemImage: downloads.isFavorite(url.absoluteString)
+                          ? "star.fill" : "star")
+                        .font(.footnote.weight(.semibold))
+                }
+            }
         }
         .padding(20)
         .glassCard()
@@ -156,6 +176,85 @@ struct DownloadView: View {
         .padding(.top, 40)
     }
 
+    /// A link sitting in the clipboard (copied in Safari/YouTube)
+    /// becomes one tap — no paste step. Detection only, never
+    /// auto-download: iOS shows its paste banner and Rafi decides.
+    private func checkClipboard() {
+        guard UIPasteboard.general.hasURLs,
+              let url = UIPasteboard.general.url,
+              url.scheme == "http" || url.scheme == "https" else {
+            clipboardLink = nil
+            return
+        }
+        clipboardLink = url.absoluteString
+    }
+
+    private func clipboardChip(_ link: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "doc.on.clipboard.fill")
+                .foregroundStyle(LinearGradient.rafiGradient)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("رابط بالحافظة").font(.caption.weight(.semibold))
+                Text(link).font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+            Spacer()
+            Button("نزّله") {
+                linkText = link
+                directDownload()
+                clipboardLink = nil
+            }
+            .font(.subheadline.weight(.bold))
+            Button("افتحه") {
+                linkText = link
+                openBrowser()
+            }
+            .font(.subheadline)
+            Button {
+                clipboardLink = nil
+            } label: { Image(systemName: "xmark.circle.fill") }
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("تجاهل")
+        }
+        .padding(14)
+        .glassCard(cornerRadius: 20)
+    }
+
+    private var favoritesRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("المفضلة").font(.headline)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(downloads.favorites, id: \.self) { fav in
+                        Button {
+                            linkText = fav
+                            openBrowser()
+                        } label: {
+                            Label(URL(string: fav)?.host ?? fav,
+                                  systemImage: "star.fill")
+                                .font(.footnote.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .glassCard(cornerRadius: 16)
+                        }
+                        .contextMenu {
+                            Button("نزّل مباشرة", systemImage: "arrow.down.to.line") {
+                                if let url = URL(string: fav) {
+                                    downloads.enqueue(url: url)
+                                }
+                            }
+                            Button("حذف من المفضلة", systemImage: "star.slash",
+                                   role: .destructive) {
+                                downloads.toggleFavorite(fav)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func normalizedURL() -> URL? {
         var text = linkText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
@@ -181,6 +280,23 @@ struct DownloadView: View {
     }
 
     private func directDownload() {
+        // Batch: several links pasted at once (one per line or
+        // space-separated) all enqueue together.
+        let parts = linkText.split(whereSeparator: { $0.isWhitespace })
+        let urls = parts.compactMap { part -> URL? in
+            var text = String(part)
+            if !text.lowercased().hasPrefix("http://"),
+               !text.lowercased().hasPrefix("https://") {
+                text = "https://" + text
+            }
+            guard text.contains(".") else { return nil }
+            return URL(string: text)
+        }
+        if urls.count > 1 {
+            for url in urls { downloads.enqueue(url: url) }
+            linkText = ""
+            return
+        }
         guard let url = normalizedURL() else {
             message = "حط رابط أولاً"
             return
@@ -198,6 +314,10 @@ struct DownloadRow: View {
     let item: DownloadItem
     @State private var shareURL: URL?
     @State private var savedToVault = false
+    @State private var previewURL: URL?
+    @State private var extractMessage: String?
+    @State private var askPassword = false
+    @State private var archivePassword = ""
 
     var body: some View {
         HStack(spacing: 12) {
@@ -255,6 +375,12 @@ struct DownloadRow: View {
                         .foregroundStyle(item.state == .failed ? Color.red : Color.orange)
                         .lineLimit(2)
                 }
+                if let sha = item.sha256 {
+                    Text("SHA-256: \(sha.prefix(16))…")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .environment(\.layoutDirection, .leftToRight)
+                }
                 if savedToVault {
                     Text("انحفظ بمكتبتك ✓")
                         .font(.caption2.weight(.semibold))
@@ -285,6 +411,19 @@ struct DownloadRow: View {
                     }
                 }
                 if item.state == .done, let url = item.localURL {
+                    Button("افتح", systemImage: "play.rectangle.fill") {
+                        previewURL = url
+                    }
+                    if let sha = item.sha256 {
+                        Button("انسخ بصمة SHA-256", systemImage: "checkmark.shield") {
+                            UIPasteboard.general.string = sha
+                        }
+                    }
+                    if ArchiveExtractor.isArchive(item.name) {
+                        Button("فك الضغط", systemImage: "archivebox.fill") {
+                            extract(password: nil)
+                        }
+                    }
                     Button("حفظ بمكتبتي", systemImage: "tray.and.arrow.up.fill") {
                         Task {
                             await engine.addFiles(urls: [url], folder: "تنزيلات")
@@ -305,11 +444,47 @@ struct DownloadRow: View {
         }
         .padding(14)
         .glassCard(cornerRadius: 20)
+        .quickLookPreview($previewURL)
+        .alert("كلمة مرور الأرشيف", isPresented: $askPassword) {
+            SecureField("كلمة المرور", text: $archivePassword)
+            Button("فك الضغط") { extract(password: archivePassword) }
+            Button("إلغاء", role: .cancel) {}
+        }
+        .alert("فك الضغط", isPresented: Binding(
+            get: { extractMessage != nil },
+            set: { if !$0 { extractMessage = nil } }
+        )) {
+            Button("حسناً", role: .cancel) { extractMessage = nil }
+        } message: { Text(extractMessage ?? "") }
         .sheet(item: Binding(
             get: { shareURL.map { ShareItem(url: $0) } },
             set: { shareURL = $0?.url }
         )) { share in
             ActivityView(items: [share.url])
+        }
+    }
+
+    private func extract(password: String?) {
+        guard let url = item.localURL else { return }
+        let folder = DownloadEngine.filesDirectory.appendingPathComponent(
+            URL(fileURLWithPath: item.name).deletingPathExtension()
+                .lastPathComponent + " (مفكوك)", isDirectory: true)
+        Task.detached(priority: .userInitiated) {
+            do {
+                let count = try ArchiveExtractor.extract(
+                    file: url, to: folder, password: password)
+                await MainActor.run {
+                    extractMessage =
+                        "انفك \(count) ملف — تلكاه بتطبيق الملفات ← RafiDrive ← Downloads"
+                }
+            } catch ArchiveError.passwordNeeded {
+                await MainActor.run { askPassword = true }
+            } catch {
+                await MainActor.run {
+                    extractMessage = (error as? LocalizedError)?
+                        .errorDescription ?? "فشل فك الضغط"
+                }
+            }
         }
     }
 
@@ -426,9 +601,11 @@ struct BrowserSheet: View {
                 }
             }
             .sheet(isPresented: $showLinks) {
-                LinksSheet(links: model.links) { link in
+                LinksSheet(links: model.links, onPick: { link in
                     startDownload(link.url)
-                }
+                }, onPickAll: { links in
+                    for link in links { startDownload(link.url) }
+                })
             }
             .sensoryFeedback(.success, trigger: startedCount)
             .onAppear {
@@ -484,6 +661,7 @@ struct LinksSheet: View {
     @Environment(\.dismiss) private var dismiss
     let links: [DiscoveredLink]
     var onPick: (DiscoveredLink) -> Void
+    var onPickAll: (([DiscoveredLink]) -> Void)?
     @State private var search = ""
 
     private var visible: [DiscoveredLink] {
@@ -496,6 +674,8 @@ struct LinksSheet: View {
                 || $0.url.absoluteString.localizedCaseInsensitiveContains(search)
         }
     }
+
+    private var fileLinks: [DiscoveredLink] { visible.filter(\.isFileLike) }
 
     var body: some View {
         NavigationStack {
@@ -553,6 +733,15 @@ struct LinksSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("إلغاء") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    if fileLinks.count > 1, let onPickAll {
+                        Button("نزّل الكل (\(fileLinks.count))") {
+                            onPickAll(fileLinks)
+                            dismiss()
+                        }
+                        .font(.subheadline.weight(.bold))
+                    }
                 }
             }
         }

@@ -20,7 +20,16 @@ on the same background session to beat per-connection throttling;
 research and limits in [`docs/DOWNLOAD_SPEED.md`](docs/DOWNLOAD_SPEED.md).
 Pause/resume/cancel, live speed + ETA, completion notification,
 save to vault or share/save to Files. Force-quit stops downloads
-until reopen, exactly like uploads.
+until reopen, exactly like uploads. Downloads appear directly in
+the Files app (RafiDrive → Downloads), no manual save step.
+
+Extras: clipboard link one-tap chip, batch downloads (many links
+at once or "download all" from the page scan), link favorites,
+in-app preview (video/image/PDF), SHA-256 per file, and Safari
+share-to-download. In-app extraction: ZIP (incl. ZipCrypto
+password), TAR, GZ, TAR.GZ. Honestly unsupported: RAR, 7z, BZ2,
+XZ, ZIP-AES — heavy/proprietary decoders; the app says so instead
+of failing silently.
 
 ## Screenshots
 

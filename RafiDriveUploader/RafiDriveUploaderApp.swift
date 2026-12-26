@@ -48,6 +48,7 @@ struct RafiDriveUploaderApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         engine.resumeQueue()
+                        DownloadEngine.shared.drainSharedURLs()
                         Task { await engine.refreshConnection() }
                     } else if phase == .background {
                         AppDelegate.scheduleRefresh()
