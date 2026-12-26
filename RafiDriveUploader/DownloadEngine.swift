@@ -23,9 +23,23 @@ import UserNotifications
 ///   fall back to one stream otherwise.
 /// - HTTP/2/3, connection reuse and multipath handover are left to
 ///   URLSession (it negotiates them; there is no faster public API).
+/// - CRITICAL (fixed 2026-12-27, Rafi: download stops / weakens
+///   hard on leaving the app): background tasks are created and
+///   resume()d SYNCHRONOUSLY in the foreground on enqueue. iOS
+///   treats any background-session task created while the app is
+///   already backgrounded as discretionary and throttles/defers it
+///   heavily, and a foreground HEAD probe gating task creation
+///   meant leaving the app during the probe froze everything with
+///   no task in the daemon at all. The probe now runs in parallel
+///   and only upgrades a just-started single stream to segments
+///   while still in the foreground; otherwise the single stream
+///   simply continues in the background at full speed.
+/// - Retries recreate the task immediately with earliestBeginDate
+///   backoff (the daemon schedules it while we are suspended).
+///   In-process Task.sleep timers freeze on suspension and stalled
+///   segmented downloads after any transient segment error.
 /// - Resume: single-stream via resumeData; segmented via finished
-///   segment files on disk (a paused segment restarts, max ~16 MiB
-///   re-fetched). Retry with exponential backoff per segment/file.
+///   segment files on disk. Retry with exponential backoff.
 /// - Any file type: no extension allow-list anywhere in the engine.
 
 enum DownloadState: String, Codable {
@@ -99,9 +113,13 @@ final class DownloadEngine: NSObject, ObservableObject {
     private var speedSamples: [UUID: (bytes: Int64, date: Date)] = [:]
     private var lastProgressPublish = Date.distantPast
     private var probing: Set<UUID> = []
-    /// Bumped whenever a waiting item is woken early (network back),
-    /// so stale backoff timers become no-ops instead of double-starts.
-    private var wakeGeneration: [UUID: Int] = [:]
+    /// Delegate events whose MainActor handling has not finished;
+    /// urlSessionDidFinishEvents must not call the system completion
+    /// handler until these drain, or iOS suspends us mid-commit.
+    private var pendingDelegateWork = 0
+    /// Items switching single-stream -> segments; a late single
+    /// finish for one of these is discarded, segments own the file.
+    private var upgrading: Set<UUID> = []
     private var liveActivity: Activity<DownloadActivityAttributes>?
     private var lastActivityUpdate = Date.distantPast
     private var lastActivityPercent = -1
@@ -114,6 +132,11 @@ final class DownloadEngine: NSObject, ObservableObject {
             ?? FileManager.default.temporaryDirectory
         let dir = documents.appendingPathComponent("Downloads", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Locked-screen background wakes must still write here:
+        // default complete protection would fail moves while locked.
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: dir.path)
         return dir
     }
     nonisolated static var filesDirectory: URL {
@@ -139,12 +162,15 @@ final class DownloadEngine: NSObject, ObservableObject {
         config.sessionSendsLaunchEvents = true
         config.allowsCellularAccess = true
         config.allowsExpensiveNetworkAccess = true
-        config.waitsForConnectivity = true
+        // Low Data Mode must not throttle background downloads.
+        config.allowsConstrainedNetworkAccess = true
+        // waitsForConnectivity is ignored on background sessions
+        // (the daemon always waits); multipath .handover needs an
+        // entitlement we do not have. Both removed 2026-12-27.
         // 6 parallel segment connections per host (browser-class).
         // HTTP/2 hosts multiplex them; HTTP/1.1 hosts get real
         // parallel connections, which is the point vs throttling.
         config.httpMaximumConnectionsPerHost = 6
-        config.multipathServiceType = .handover
         config.timeoutIntervalForRequest = 120
         config.timeoutIntervalForResource = 7 * 24 * 3600
         session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
@@ -157,6 +183,10 @@ final class DownloadEngine: NSObject, ObservableObject {
             guard online else { return }
             Task { @MainActor in self?.resumeWaitingForNetwork() }
         }
+        // Adopt an activity from a previous process so completion
+        // in a background relaunch can update/end it (otherwise the
+        // island stayed frozen until the app was opened).
+        liveActivity = Activity<DownloadActivityAttributes>.activities.first
         reattach()
         drainSharedURLs()
     }
@@ -165,16 +195,39 @@ final class DownloadEngine: NSObject, ObservableObject {
 
     @discardableResult
     func enqueue(url: URL, suggestedName: String? = nil,
-                 headers: [String: String] = [:]) -> UUID {
+                 headers: [String: String] = [:],
+                 knownTotal: Int64 = -1,
+                 acceptsRanges: Bool = false) -> UUID {
         let name = suggestedName.flatMap { $0.isEmpty ? nil : $0 }
             ?? Self.fileName(from: url)
         var item = DownloadItem(urlString: url.absoluteString, name: name)
         item.headers = headers
+        if knownTotal > 0 { item.totalBytes = knownTotal }
         items.insert(item, at: 0)
         persist()
         requestNotificationPermission()
-        start(item.id)
+        // Tasks are created NOW, synchronously, in the foreground:
+        // known size+Range (browser confirmation already probed)
+        // goes straight to segments; anything else starts
+        // single-stream immediately and may upgrade in parallel.
+        if acceptsRanges, knownTotal >= 16 * 1024 * 1024 {
+            update(item.id) { $0.state = .downloading }
+            makeSegments(item.id, total: knownTotal)
+            persist()
+            startLiveActivityIfNeeded()
+            startMissingSegments(item.id)
+        } else {
+            start(item.id)
+        }
         return item.id
+    }
+
+    /// Called on scenePhase .background: persist + one final island
+    /// update with current speed, so what Rafi sees after leaving
+    /// is fresh, not whatever the last foreground tick left.
+    func handleEnterBackground() {
+        persist()
+        refreshLiveActivity(force: true)
     }
 
     func pause(_ id: UUID) {
@@ -296,9 +349,6 @@ final class DownloadEngine: NSObject, ObservableObject {
         guard let item = items.first(where: { $0.id == id }),
               item.state == .queued || item.state == .paused,
               !probing.contains(id),
-              // Segmented items may legitimately have other segments
-              // still flying when a retry fires; startMissingSegments
-              // dedupes. Single-stream must not double-start.
               item.isSegmented
                 || !inflight.values.contains(where: { $0.itemID == id })
         else { return }
@@ -309,36 +359,55 @@ final class DownloadEngine: NSObject, ObservableObject {
             startMissingSegments(id)
             return
         }
-        if item.resumeData != nil {
-            startSingle(id)   // resume blob already knows its ranges
-            return
-        }
-        // Probe first (foreground, seconds): size + Range support
-        // decide segmented vs single. A failed probe never blocks
-        // the download — it just means single-stream.
+        // Background task FIRST, synchronously, while we are still
+        // in the foreground (see header). The HEAD probe runs in
+        // parallel and only upgrades to segments if it returns
+        // while the app is active and little has arrived; if Rafi
+        // leaves meanwhile, the single stream keeps downloading
+        // in the daemon at full speed — never a frozen probe.
+        startSingle(id)
+        if item.resumeData == nil { probeUpgrade(id) }
+    }
+
+    private func probeUpgrade(_ id: UUID) {
+        guard let item = items.first(where: { $0.id == id }),
+              !probing.contains(id) else { return }
         probing.insert(id)
         Task { [weak self] in
             let probe = await Self.probe(item: item)
             guard let self else { return }
             self.probing.remove(id)
-            guard self.items.first(where: { $0.id == id })?.state == .downloading
-            else { return }   // paused/cancelled while probing
-            if let probe {
-                self.update(id) {
-                    if probe.total > 0 { $0.totalBytes = probe.total }
-                    if let name = probe.name, !$0.name.contains(".") {
-                        $0.name = name
-                    }
-                }
-                if probe.acceptsRanges, probe.total >= 16 * 1024 * 1024 {
-                    self.makeSegments(id, total: probe.total)
-                    self.persist()
-                    self.startMissingSegments(id)
-                    return
+            guard let probe,
+                  let current = self.items.first(where: { $0.id == id }),
+                  current.state == .downloading, !current.isSegmented
+            else { return }
+            self.update(id) {
+                if probe.total > 0 { $0.totalBytes = probe.total }
+                if let name = probe.name, !$0.name.contains(".") {
+                    $0.name = name
                 }
             }
             self.persist()
-            self.startSingle(id)
+            guard probe.acceptsRanges, probe.total >= 16 * 1024 * 1024,
+                  current.bytesReceived < 8 * 1024 * 1024,
+                  UIApplication.shared.applicationState == .active
+            else { return }   // single stream continues, background-safe
+            // Switch to segments: cancel the single task (its
+            // cancelled-error is ignored; a late finish is discarded
+            // via `upgrading`), create ALL segment tasks now, still
+            // in the foreground, so none is discretionary-throttled.
+            self.upgrading.insert(id)
+            let ids = self.inflight.filter { $0.value.itemID == id }.map { $0.key }
+            for taskID in ids { self.inflight[taskID] = nil }
+            self.session.getAllTasks { tasks in
+                for task in tasks where ids.contains(task.taskIdentifier) {
+                    task.cancel()
+                }
+            }
+            self.makeSegments(id, total: probe.total)
+            self.persist()
+            self.startMissingSegments(id)
+            self.upgrading.remove(id)
         }
     }
 
@@ -364,11 +433,16 @@ final class DownloadEngine: NSObject, ObservableObject {
     }
 
     private func makeSegments(_ id: UUID, total: Int64) {
-        // ~8-16 MiB per segment, at most 6 in parallel: enough to
-        // beat per-connection throttles without hammering the host
-        // or fragmenting small files.
-        let target: Int64 = 12 * 1024 * 1024
-        let count = max(2, min(6, Int((total + target - 1) / target)))
+        // 64 MiB segments, ALL tasks created upfront in the
+        // foreground (httpMaximumConnectionsPerHost=6 queues the
+        // rest inside the daemon, non-discretionary). Before, a
+        // 4.2 GiB file was 6x ~700 MiB segments: one transient
+        // error stalled a huge chunk, and the island got no
+        // background wake to update from for ages. 64 MiB segment
+        // finishes wake us regularly, so the Dynamic Island and
+        // notifications stay live in the background too.
+        let target: Int64 = 64 * 1024 * 1024
+        let count = max(2, Int((total + target - 1) / target))
         let size = (total + Int64(count) - 1) / Int64(count)
         var segments: [DownloadSegment] = []
         var start: Int64 = 0
@@ -445,6 +519,14 @@ final class DownloadEngine: NSObject, ObservableObject {
 
     private func assemble(_ id: UUID) {
         guard let item = items.first(where: { $0.id == id }) else { return }
+        // Multi-GB concatenation in a background relaunch needs an
+        // assertion or iOS suspends us mid-copy.
+        var assertion = UIBackgroundTaskIdentifier.invalid
+        assertion = UIApplication.shared.beginBackgroundTask(
+            withName: "rafidrive-assemble") {
+            UIApplication.shared.endBackgroundTask(assertion)
+        }
+        defer { UIApplication.shared.endBackgroundTask(assertion) }
         let destination = uniqueFileURL(name: item.name)
         let parts = partsDirectory(for: id)
         // Streaming concatenation; runs in the background-relaunch
@@ -522,58 +604,100 @@ final class DownloadEngine: NSObject, ObservableObject {
             .contains(code)
     }
 
+    /// Retry WITHOUT in-process timers: the replacement task is
+    /// created immediately and the daemon schedules it via
+    /// earliestBeginDate while the app is suspended. (Task.sleep
+    /// backoff froze on suspension — one segment error stalled the
+    /// whole download until Rafi reopened the app.)
     private func fail(_ id: UUID, message: String, retryable: Bool,
-                      network: Bool = false) {
+                      network: Bool = false, segment: Int = -1,
+                      resume: Data? = nil) {
         guard let item = items.first(where: { $0.id == id }),
               item.state != .done, item.state != .paused else { return }
-        let ids = inflight.filter { $0.value.itemID == id }.map { $0.key }
-        if network {
-            // Quiet wait: 15s → 30s → 60s cap, no CPU loop, and the
-            // path monitor usually wakes it long before the timer.
+        if retryable, network || item.retryCount < 8 {
             let attempt = item.retryCount + 1
-            let delay = min(60.0, 15.0 * pow(2.0, Double(min(attempt, 3) - 1)))
+            let delay = network
+                ? min(60.0, 15.0 * pow(2.0, Double(min(attempt, 3) - 1)))
+                : min(60.0, pow(2.0, Double(attempt))) + Double.random(in: 0...1)
             update(id) {
-                $0.state = .queued
+                $0.state = .downloading
                 $0.retryCount = attempt
-                $0.errorMessage = "ينتظر رجوع النت…"
+                $0.errorMessage = network ? "ينتظر رجوع النت…" : message
+                if let resume {
+                    if segment >= 0, $0.segments.indices.contains(segment) {
+                        $0.segments[segment].resumeData = resume
+                    } else if segment == -1 {
+                        $0.resumeData = resume
+                    }
+                }
             }
-            speeds[id] = nil
             persist()
             refreshLiveActivity(force: true)
-            scheduleWake(id, after: delay)
-        } else if retryable, item.retryCount < 8 {
-            let attempt = item.retryCount + 1
-            let delay = min(60.0, pow(2.0, Double(attempt))) + Double.random(in: 0...1)
-            update(id) {
-                $0.state = .queued
-                $0.retryCount = attempt
-                $0.errorMessage = message
-            }
-            speeds[id] = nil
-            persist()
-            scheduleWake(id, after: delay)
-        } else {
-            session.getAllTasks { tasks in
-                for task in tasks where ids.contains(task.taskIdentifier) { task.cancel() }
-            }
-            for taskID in ids { inflight[taskID] = nil }
-            update(id) { $0.state = .failed; $0.errorMessage = message }
-            speeds[id] = nil
-            persist()
-            notify(title: "فشل التنزيل", body: item.name)
+            restart(id, segment: segment, after: delay)
+            return
         }
+        let ids = inflight.filter { $0.value.itemID == id }.map { $0.key }
+        session.getAllTasks { tasks in
+            for task in tasks where ids.contains(task.taskIdentifier) { task.cancel() }
+        }
+        for taskID in ids { inflight[taskID] = nil }
+        update(id) { $0.state = .failed; $0.errorMessage = message }
+        speeds[id] = nil
+        persist()
+        refreshLiveActivity(force: true)
+        notify(title: "فشل التنزيل", body: item.name)
     }
 
-    private func scheduleWake(_ id: UUID, after delay: TimeInterval) {
-        let generation = (wakeGeneration[id] ?? 0) + 1
-        wakeGeneration[id] = generation
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard let self, self.wakeGeneration[id] == generation,
-                  self.items.first(where: { $0.id == id })?.state == .queued
+    /// Recreate one task (segment or single) with daemon-side
+    /// backoff. Other segments keep flying untouched.
+    private func restart(_ id: UUID, segment: Int, after delay: TimeInterval) {
+        guard let item = items.first(where: { $0.id == id }),
+              item.state == .downloading else { return }
+        if segment >= 0 {
+            guard item.segments.indices.contains(segment),
+                  !item.segments[segment].done,
+                  !inflight.values.contains(
+                    where: { $0.itemID == id && $0.segment == segment })
             else { return }
-            self.start(id)
+            let seg = item.segments[segment]
+            let task: URLSessionDownloadTask
+            if let resume = seg.resumeData {
+                task = session.downloadTask(withResumeData: resume)
+                update(id) { $0.segments[segment].resumeData = nil }
+            } else if let request = request(
+                for: item, range: "bytes=\(seg.start)-\(seg.end)") {
+                task = session.downloadTask(with: request)
+            } else { return }
+            task.taskDescription = "\(id.uuidString)|\(segment)"
+            task.priority = URLSessionTask.highPriority
+            task.earliestBeginDate = Date().addingTimeInterval(delay)
+            task.countOfBytesClientExpectsToReceive = seg.length
+            inflight[task.taskIdentifier] = (id, segment)
+            task.resume()
+        } else if item.isSegmented {
+            // Whole-item retry on a segmented file: restart only
+            // the missing segments, finished ones stay on disk.
+            startMissingSegments(id)
+        } else {
+            guard !inflight.values.contains(where: { $0.itemID == id })
+            else { return }
+            let task: URLSessionDownloadTask
+            if let resume = item.resumeData {
+                task = session.downloadTask(withResumeData: resume)
+                update(id) { $0.resumeData = nil }
+            } else if let request = request(for: item) {
+                task = session.downloadTask(with: request)
+            } else { return }
+            task.taskDescription = "\(id.uuidString)|-1"
+            task.priority = URLSessionTask.highPriority
+            task.earliestBeginDate = Date().addingTimeInterval(delay)
+            if item.totalBytes > 0 {
+                task.countOfBytesClientExpectsToReceive = item.totalBytes
+            }
+            inflight[task.taskIdentifier] = (id, -1)
+            task.resume()
         }
+        persist()
     }
 
     /// Connectivity is back: restart everything waiting on it, now.
@@ -581,7 +705,6 @@ final class DownloadEngine: NSObject, ObservableObject {
     /// already fetched is fetched again (segment partials included).
     private func resumeWaitingForNetwork() {
         for item in items where item.state == .queued {
-            wakeGeneration[item.id, default: 0] += 1  // kill stale timers
             update(item.id) { $0.retryCount = 0 }
             start(item.id)
         }
@@ -624,7 +747,7 @@ final class DownloadEngine: NSObject, ObservableObject {
         // Starting requires foreground (same rule as uploads).
         guard UIApplication.shared.applicationState == .active else { return }
         let content = ActivityContent(state: activityState(),
-                                      staleDate: Date().addingTimeInterval(120))
+                                      staleDate: Date().addingTimeInterval(900))
         liveActivity = try? Activity.request(
             attributes: DownloadActivityAttributes(), content: content,
             pushType: nil)
@@ -633,6 +756,9 @@ final class DownloadEngine: NSObject, ObservableObject {
     }
 
     private func refreshLiveActivity(force: Bool = false) {
+        if liveActivity == nil {
+            liveActivity = Activity<DownloadActivityAttributes>.activities.first
+        }
         guard let activity = liveActivity else {
             if activeCount > 0 { startLiveActivityIfNeeded() }
             return
@@ -650,14 +776,22 @@ final class DownloadEngine: NSObject, ObservableObject {
         }
         let state = activityState()
         let percent = Int(state.progress * 100)
-        guard force
-            || (percent != lastActivityPercent
-                && Date().timeIntervalSince(lastActivityUpdate) >= 5)
+        // Force (segment finish / error / entering background /
+        // completion) still respects a 4s floor so the island
+        // never churns or heats the phone; normal progress ticks
+        // need a percent change + 5s. Background wakes come from
+        // 64 MiB segment finishes, so the island stays live
+        // without the app running. (Per-second ticking while
+        // suspended would need APNs push updates — no server /
+        // push entitlement on free signing, so segment-finish
+        // updates are the honest maximum.)
+        guard Date().timeIntervalSince(lastActivityUpdate) >= (force ? 4 : 5),
+              force || percent != lastActivityPercent
         else { return }
         lastActivityUpdate = Date()
         lastActivityPercent = percent
         let content = ActivityContent(
-            state: state, staleDate: Date().addingTimeInterval(120))
+            state: state, staleDate: Date().addingTimeInterval(900))
         Task { await activity.update(content) }
     }
 
@@ -712,7 +846,8 @@ final class DownloadEngine: NSObject, ObservableObject {
 
     private func persist() {
         guard let data = try? JSONEncoder().encode(items) else { return }
-        try? data.write(to: storeURL, options: .atomic)
+        try? data.write(to: storeURL, options: [
+            .atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     private func load() -> [DownloadItem] {
@@ -833,16 +968,25 @@ extension DownloadEngine: URLSessionDownloadDelegate {
         let moved = (try? FileManager.default.moveItem(at: location, to: staging)) != nil
         let suggested = http?.suggestedFilename
         Task { @MainActor in
+            self.pendingDelegateWork += 1
+            defer { self.pendingDelegateWork -= 1 }
             self.inflight[downloadTask.taskIdentifier] = nil
+            if parsed.segment == -1, self.upgrading.contains(parsed.itemID) {
+                // Single stream superseded by segments mid-flight.
+                try? FileManager.default.removeItem(at: staging)
+                return
+            }
             guard moved else {
-                self.fail(parsed.itemID, message: "تعذّر حفظ الملف", retryable: true)
+                self.fail(parsed.itemID, message: "تعذّر حفظ الملف",
+                          retryable: true, segment: parsed.segment)
                 return
             }
             guard (200..<300).contains(status) else {
                 try? FileManager.default.removeItem(at: staging)
                 self.fail(parsed.itemID,
                           message: "الخادم رد \(status)",
-                          retryable: status >= 500 || status == 429)
+                          retryable: status >= 500 || status == 429,
+                          segment: parsed.segment)
                 return
             }
             guard let item = self.items.first(where: { $0.id == parsed.itemID })
@@ -877,7 +1021,7 @@ extension DownloadEngine: URLSessionDownloadDelegate {
                     try FileManager.default.moveItem(at: staging, to: part)
                 } catch {
                     self.fail(parsed.itemID, message: "تعذّر حفظ جزء",
-                              retryable: true)
+                              retryable: true, segment: parsed.segment)
                     return
                 }
                 self.update(parsed.itemID) { item in
@@ -892,6 +1036,8 @@ extension DownloadEngine: URLSessionDownloadDelegate {
                 }
                 self.sampleSpeed(parsed.itemID)
                 self.persist()
+                // Background wake: keep the island truthful.
+                self.refreshLiveActivity(force: true)
                 if let fresh = self.items.first(where: { $0.id == parsed.itemID }),
                    fresh.segments.allSatisfy({ $0.done }) {
                     self.assemble(parsed.itemID)
@@ -932,32 +1078,32 @@ extension DownloadEngine: URLSessionDownloadDelegate {
         let nsError = error as NSError
         let resume = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         Task { @MainActor in
+            self.pendingDelegateWork += 1
+            defer { self.pendingDelegateWork -= 1 }
             self.inflight[task.taskIdentifier] = nil
             guard let item = self.items.first(where: { $0.id == parsed.itemID }),
                   item.state == .downloading else { return }
             if nsError.code == NSURLErrorCancelled {
-                return   // pause/cancel already handled by the caller
-            }
-            if let resume {
-                if parsed.segment == -1 {
-                    self.update(parsed.itemID) { $0.resumeData = resume }
-                } else {
-                    self.update(parsed.itemID) { item in
-                        if item.segments.indices.contains(parsed.segment) {
-                            item.segments[parsed.segment].resumeData = resume
-                        }
-                    }
-                }
+                return   // pause/cancel/upgrade already handled
             }
             self.fail(parsed.itemID,
                       message: APIClient.friendly(error), retryable: true,
-                      network: Self.isNetworkError(error))
+                      network: Self.isNetworkError(error),
+                      segment: parsed.segment, resume: resume)
         }
     }
 
     nonisolated func urlSessionDidFinishEvents(
         forBackgroundURLSession session: URLSession) {
         Task { @MainActor in
+            // Do not release the system handler until delegate
+            // commits (file moves, retries, assembly, island)
+            // finish — releasing early suspends us mid-commit.
+            // Bounded so we never watchdog ourselves.
+            let deadline = Date().addingTimeInterval(25)
+            while self.pendingDelegateWork > 0, Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
             self.backgroundCompletionHandler?()
             self.backgroundCompletionHandler = nil
         }

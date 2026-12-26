@@ -620,6 +620,7 @@ struct BrowserSheet: View {
     @State private var readerText: String?
     @State private var probeName: String?
     @State private var probeSize: Int64?
+    @State private var probeRanges = false
     @State private var isProbing = false
 
     var body: some View {
@@ -835,6 +836,7 @@ struct BrowserSheet: View {
         pending = item
         probeName = nil
         probeSize = nil
+        probeRanges = false
         isProbing = urls.count == 1
         showConfirm = true
         guard urls.count == 1 else { return }
@@ -846,6 +848,7 @@ struct BrowserSheet: View {
             isProbing = false
             if let name = info.name, !name.isEmpty { probeName = name }
             probeSize = info.size
+            probeRanges = info.ranges
         }
     }
 
@@ -860,14 +863,19 @@ struct BrowserSheet: View {
 
     private func confirmDownload(_ item: PendingDownload) {
         pending = nil
+        // Capture probe results now: enqueue creates background
+        // tasks synchronously in the foreground with them, so
+        // leaving the app right after «تنزيل» cannot stall or
+        // discretionary-throttle the download.
+        let knownTotal = item.urls.count == 1 ? (probeSize ?? -1) : -1
+        let ranges = item.urls.count == 1 && probeRanges
+        let name = item.urls.count == 1 ? (probeName ?? item.name) : nil
         for url in item.urls {
             Task {
                 let headers = await model.headers(for: url)
                 downloads.enqueue(
-                    url: url,
-                    suggestedName: item.urls.count == 1
-                        ? (probeName ?? item.name) : nil,
-                    headers: headers)
+                    url: url, suggestedName: name, headers: headers,
+                    knownTotal: knownTotal, acceptsRanges: ranges)
                 startedCount += 1
             }
         }
@@ -876,13 +884,13 @@ struct BrowserSheet: View {
     /// HEAD only — asks the server for name/size, downloads nothing.
     /// Any failure just means the dialog shows the name alone.
     private static func probe(_ url: URL, headers: [String: String])
-        async -> (name: String?, size: Int64?) {
+        async -> (name: String?, size: Int64?, ranges: Bool) {
         var request = URLRequest(url: url, timeoutInterval: 8)
         request.httpMethod = "HEAD"
         for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
         guard let (_, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse,
-              (200..<400).contains(http.statusCode) else { return (nil, nil) }
+              (200..<400).contains(http.statusCode) else { return (nil, nil, false) }
         var name: String?
         if let disposition = http.value(forHTTPHeaderField: "Content-Disposition") {
             let marker = disposition.contains("filename*=") ? "filename*=" : "filename="
@@ -896,8 +904,10 @@ struct BrowserSheet: View {
         }
         let length = http.value(forHTTPHeaderField: "Content-Length")
             .flatMap(Int64.init)
+        let ranges = (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "")
+            .lowercased().contains("bytes")
         return (name, length ?? (http.expectedContentLength > 0
-                                 ? http.expectedContentLength : nil))
+                                 ? http.expectedContentLength : nil), ranges)
     }
 }
 

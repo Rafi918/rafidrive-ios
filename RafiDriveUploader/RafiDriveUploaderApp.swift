@@ -51,6 +51,7 @@ struct RafiDriveUploaderApp: App {
                         DownloadEngine.shared.drainSharedURLs()
                         Task { await engine.refreshConnection() }
                     } else if phase == .background {
+                        DownloadEngine.shared.handleEnterBackground()
                         AppDelegate.scheduleRefresh()
                         if AutoBackupStore.biometricLock { locked = true }
                     }
