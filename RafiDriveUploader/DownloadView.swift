@@ -1,0 +1,742 @@
+import SwiftUI
+import UIKit
+import WebKit
+
+/// «تنزيل» tab: paste a link, browse it inside the app, pick a file,
+/// leave — the background engine finishes it alone. No file type is
+/// refused: direct links of any extension download as-is, and the
+/// page scan lists every link (known file types first).
+struct DownloadView: View {
+    @EnvironmentObject private var engine: UploadEngine
+    @StateObject private var downloads = DownloadEngine.shared
+    @State private var linkText = ""
+    @State private var browserURL: URL?
+    @State private var showBrowser = false
+    @State private var message: String?
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                AuroraBackground()
+                ScrollView {
+                    VStack(spacing: 16) {
+                        header
+                        linkCard
+                        if !downloads.items.isEmpty {
+                            listHeader
+                            LazyVStack(spacing: 10) {
+                                ForEach(downloads.items) { item in
+                                    DownloadRow(item: item)
+                                        .environmentObject(engine)
+                                        .environmentObject(downloads)
+                                }
+                            }
+                        } else {
+                            emptyState
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 32)
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showBrowser) {
+                if let browserURL {
+                    BrowserSheet(initialURL: browserURL)
+                        .environmentObject(downloads)
+                }
+            }
+            .alert("تنبيه", isPresented: Binding(
+                get: { message != nil },
+                set: { if !$0 { message = nil } }
+            )) {
+                Button("حسناً", role: .cancel) { message = nil }
+            } message: {
+                Text(message ?? "")
+            }
+            .sensoryFeedback(.success, trigger: downloads.completionTick)
+        }
+    }
+
+    private var header: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("تنزيل")
+                    .font(.largeTitle.bold())
+                    .foregroundStyle(LinearGradient.rafiGradient)
+                Text("ينزّل بالخلفية وانت طالع")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if downloads.activeCount > 0 {
+                Text("\(downloads.activeCount) شغال")
+                    .font(.footnote.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .glassCard(cornerRadius: 16)
+            }
+        }
+        .padding(.top, 8)
+    }
+
+    private var linkCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 44))
+                .foregroundStyle(LinearGradient.rafiGradient)
+            HStack(spacing: 8) {
+                Image(systemName: "link").foregroundStyle(.secondary)
+                TextField("الصق الرابط هنا", text: $linkText)
+                    .textFieldStyle(.plain)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    .submitLabel(.go)
+                    .onSubmit { openBrowser() }
+                Button {
+                    if let pasted = UIPasteboard.general.string {
+                        linkText = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                }
+                .accessibilityLabel("لصق")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(.quaternary.opacity(0.5),
+                        in: RoundedRectangle(cornerRadius: 14))
+            HStack(spacing: 12) {
+                Button {
+                    openBrowser()
+                } label: {
+                    Label("افتح بالمتصفح", systemImage: "safari.fill")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .primaryButton()
+                Button {
+                    directDownload()
+                } label: {
+                    Label("نزّل مباشرة", systemImage: "arrow.down.to.line")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .secondaryButton()
+            }
+        }
+        .padding(20)
+        .glassCard()
+    }
+
+    private var listHeader: some View {
+        HStack {
+            Text("تنزيلاتي").font(.headline)
+            Spacer()
+            if downloads.items.contains(where: { $0.state == .done }) {
+                Button("مسح المكتمل") { downloads.clearDone() }
+                    .font(.footnote)
+            }
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "arrow.down.doc")
+                .font(.system(size: 36))
+                .foregroundStyle(.tertiary)
+            Text("لا تنزيلات بعد")
+                .font(.headline)
+                .foregroundStyle(.secondary)
+            Text("الصق رابطاً واختر الملف، واطلع — يكمل وحده")
+                .font(.footnote)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.top, 40)
+    }
+
+    private func normalizedURL() -> URL? {
+        var text = linkText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if text.contains(" ") || !text.contains(".") {
+            let query = text.addingPercentEncoding(
+                withAllowedCharacters: .urlQueryAllowed) ?? text
+            return URL(string: "https://duckduckgo.com/?q=\(query)")
+        }
+        if !text.lowercased().hasPrefix("http://"),
+           !text.lowercased().hasPrefix("https://") {
+            text = "https://" + text
+        }
+        return URL(string: text)
+    }
+
+    private func openBrowser() {
+        guard let url = normalizedURL() else {
+            message = "حط رابط أولاً"
+            return
+        }
+        browserURL = url
+        showBrowser = true
+    }
+
+    private func directDownload() {
+        guard let url = normalizedURL() else {
+            message = "حط رابط أولاً"
+            return
+        }
+        downloads.enqueue(url: url)
+        linkText = ""
+    }
+}
+
+// MARK: - Row
+
+struct DownloadRow: View {
+    @EnvironmentObject private var engine: UploadEngine
+    @EnvironmentObject private var downloads: DownloadEngine
+    let item: DownloadItem
+    @State private var shareURL: URL?
+    @State private var savedToVault = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: iconName)
+                .font(.title2)
+                .foregroundStyle(LinearGradient.rafiGradient)
+                .frame(width: 36)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                HStack(spacing: 6) {
+                    Text(item.state.arabicLabel)
+                    Text("·")
+                    if item.totalBytes > 0 {
+                        Text("\(ByteFormat.string(item.bytesReceived)) / \(ByteFormat.string(item.totalBytes))")
+                            .monospacedDigit()
+                    } else {
+                        Text(ByteFormat.string(item.bytesReceived))
+                            .monospacedDigit()
+                    }
+                    if item.isSegmented, item.state == .downloading {
+                        Text("· \(item.segments.filter { !$0.done }.count) أجزاء")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                if item.state == .downloading,
+                   let speed = downloads.speeds[item.id], speed > 1024 {
+                    HStack(spacing: 6) {
+                        Text("\(ByteFormat.string(Int64(speed)))/ث")
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                        if let eta = downloads.eta(for: item) {
+                            Text("· باقي \(Self.etaText(eta))")
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.rafiAccent)
+                }
+                if item.state == .downloading || item.state == .queued {
+                    if item.totalBytes > 0 {
+                        ProgressView(value: item.progress)
+                            .tint(Color.rafiAccent)
+                            .animation(.spring(duration: 0.4), value: item.progress)
+                    } else {
+                        ProgressView().tint(Color.rafiAccent)
+                    }
+                }
+                if let error = item.errorMessage,
+                   item.state == .failed || item.state == .queued {
+                    Text(error)
+                        .font(.caption2)
+                        .foregroundStyle(item.state == .failed ? Color.red : Color.orange)
+                        .lineLimit(2)
+                }
+                if savedToVault {
+                    Text("انحفظ بمكتبتك ✓")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.rafiCyan)
+                }
+            }
+            Spacer()
+            if item.state == .done {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(Color.rafiCyan)
+                    .font(.title3)
+            } else if item.totalBytes > 0 {
+                Text("\(Int(item.progress * 100))٪")
+                    .font(.footnote.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
+            }
+            Menu {
+                if item.state == .downloading || item.state == .queued {
+                    Button("إيقاف مؤقت", systemImage: "pause.fill") {
+                        downloads.pause(item.id)
+                    }
+                }
+                if item.state == .paused || item.state == .failed {
+                    Button(item.state == .failed ? "إعادة المحاولة" : "استئناف",
+                           systemImage: "arrow.clockwise") {
+                        downloads.resume(item.id)
+                    }
+                }
+                if item.state == .done, let url = item.localURL {
+                    Button("حفظ بمكتبتي", systemImage: "tray.and.arrow.up.fill") {
+                        Task {
+                            await engine.addFiles(urls: [url], folder: "تنزيلات")
+                            savedToVault = true
+                        }
+                    }
+                    Button("مشاركة / حفظ بالملفات", systemImage: "square.and.arrow.up") {
+                        shareURL = url
+                    }
+                }
+                Button("إلغاء وحذف", systemImage: "trash", role: .destructive) {
+                    downloads.cancel(item.id)
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle").foregroundStyle(.secondary)
+            }
+            .accessibilityLabel("خيارات \(item.name)")
+        }
+        .padding(14)
+        .glassCard(cornerRadius: 20)
+        .sheet(item: Binding(
+            get: { shareURL.map { ShareItem(url: $0) } },
+            set: { shareURL = $0?.url }
+        )) { share in
+            ActivityView(items: [share.url])
+        }
+    }
+
+    private var iconName: String {
+        switch URL(fileURLWithPath: item.name).pathExtension.lowercased() {
+        case "jpg", "jpeg", "png", "heic", "heif", "gif", "webp": return "photo.fill"
+        case "mov", "mp4", "m4v", "avi", "mkv", "webm": return "video.fill"
+        case "mp3", "m4a", "wav", "aac", "flac", "ogg": return "music.note"
+        case "zip", "rar", "7z", "tar", "gz", "xz", "bz2": return "archivebox.fill"
+        case "pdf", "epub": return "doc.richtext.fill"
+        case "ipa", "apk", "exe", "dmg", "iso": return "app.badge.fill"
+        default: return "doc.fill"
+        }
+    }
+
+    private static func etaText(_ seconds: TimeInterval) -> String {
+        let total = Int(seconds.rounded())
+        if total < 60 { return "\(total) ثانية" }
+        if total < 3600 { return "\(total / 60) دقيقة" }
+        return "\(total / 3600) ساعة \((total % 3600) / 60) دقيقة"
+    }
+}
+
+private struct ShareItem: Identifiable {
+    let url: URL
+    var id: String { url.path }
+}
+
+struct ActivityView: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController,
+                                context: Context) {}
+}
+
+// MARK: - Browser
+
+struct DiscoveredLink: Identifiable, Equatable {
+    let url: URL
+    let label: String
+    var id: String { url.absoluteString }
+    var isFileLike: Bool {
+        DownloadBrowser.fileExtensions.contains(url.pathExtension.lowercased())
+    }
+}
+
+enum DownloadBrowser {
+    /// Known file types sort first in the page scan; every other
+    /// link is still listed and downloadable — no type is refused.
+    static let fileExtensions: Set<String> = [
+        "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst",
+        "pdf", "epub", "mobi", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+        "txt", "csv", "rtf", "odt",
+        "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "wmv", "flv",
+        "mp3", "m4a", "wav", "flac", "aac", "ogg", "opus", "wma",
+        "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "svg", "tiff",
+        "iso", "img", "dmg", "pkg", "ipa", "apk", "exe", "msi", "deb", "rpm",
+        "bin", "dat", "srt", "ass", "torrent",
+    ]
+    static let userAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
+        + "Mobile/15E148 Safari/604.1"
+}
+
+struct BrowserSheet: View {
+    @EnvironmentObject private var downloads: DownloadEngine
+    @Environment(\.dismiss) private var dismiss
+    let initialURL: URL
+    @StateObject private var model = BrowserModel()
+    @State private var showLinks = false
+    @State private var startedCount = 0
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                addressBar
+                if model.progress < 1, model.isLoading {
+                    ProgressView(value: model.progress)
+                        .tint(Color.rafiAccent)
+                }
+                WebView(model: model)
+                    .ignoresSafeArea(edges: .bottom)
+            }
+            .navigationTitle(model.title.isEmpty ? "المتصفح" : model.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("تم") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button { model.goBack() } label: {
+                        Image(systemName: "chevron.backward")
+                    }
+                    .disabled(!model.canGoBack)
+                    Button { model.goForward() } label: {
+                        Image(systemName: "chevron.forward")
+                    }
+                    .disabled(!model.canGoForward)
+                    Spacer()
+                    Button {
+                        showLinks = true
+                    } label: {
+                        Label("ملفات الصفحة (\(model.links.count))",
+                              systemImage: "arrow.down.doc.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    Spacer()
+                    Button { model.reload() } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+            }
+            .sheet(isPresented: $showLinks) {
+                LinksSheet(links: model.links) { link in
+                    startDownload(link.url)
+                }
+            }
+            .sensoryFeedback(.success, trigger: startedCount)
+            .onAppear {
+                model.onDownload = { url in startDownload(url) }
+                model.load(initialURL)
+            }
+        }
+    }
+
+    private var addressBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "lock.fill")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(model.address)
+                .font(.footnote)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .environment(\.layoutDirection, .leftToRight)
+            if let current = model.currentURL {
+                Button {
+                    startDownload(current)
+                } label: {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(LinearGradient.rafiGradient)
+                }
+                .accessibilityLabel("نزّل هذه الصفحة كملف")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(.quaternary.opacity(0.5),
+                    in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    /// Hand the URL to the background engine with the browser's
+    /// cookies + UA, so logged-in / gated links keep working after
+    /// leaving. Then the user can close everything — it finishes alone.
+    private func startDownload(_ url: URL) {
+        Task {
+            let headers = await model.headers(for: url)
+            downloads.enqueue(url: url, headers: headers)
+            startedCount += 1
+        }
+    }
+}
+
+struct LinksSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let links: [DiscoveredLink]
+    var onPick: (DiscoveredLink) -> Void
+    @State private var search = ""
+
+    private var visible: [DiscoveredLink] {
+        let sorted = links.sorted {
+            ($0.isFileLike ? 0 : 1, $0.label) < ($1.isFileLike ? 0 : 1, $1.label)
+        }
+        guard !search.isEmpty else { return sorted }
+        return sorted.filter {
+            $0.label.localizedCaseInsensitiveContains(search)
+                || $0.url.absoluteString.localizedCaseInsensitiveContains(search)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if links.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "doc.questionmark")
+                            .font(.system(size: 36)).foregroundStyle(.tertiary)
+                        Text("لا روابط ملفات بهذه الصفحة")
+                            .foregroundStyle(.secondary)
+                        Text("جرّب تفتح صفحة التنزيل نفسها")
+                            .font(.footnote).foregroundStyle(.tertiary)
+                    }
+                } else {
+                    List(visible) { link in
+                        Button {
+                            onPick(link)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: link.isFileLike
+                                      ? "arrow.down.doc.fill" : "link")
+                                    .foregroundStyle(link.isFileLike
+                                                     ? Color.rafiViolet : Color.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(link.label.isEmpty
+                                         ? DownloadEngine.fileName(from: link.url)
+                                         : link.label)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .foregroundStyle(.primary)
+                                    Text(link.url.host ?? link.url.absoluteString)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if !link.url.pathExtension.isEmpty {
+                                    Text(link.url.pathExtension.uppercased())
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Color.rafiViolet.opacity(0.15),
+                                                    in: Capsule())
+                                }
+                            }
+                        }
+                    }
+                    .searchable(text: $search, prompt: "بحث")
+                }
+            }
+            .navigationTitle("اختر ملفاً للتنزيل")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("إلغاء") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - WKWebView plumbing
+
+@MainActor
+final class BrowserModel: ObservableObject {
+    @Published var title = ""
+    @Published var address = ""
+    @Published var currentURL: URL?
+    @Published var progress: Double = 0
+    @Published var isLoading = false
+    @Published var canGoBack = false
+    @Published var canGoForward = false
+    @Published var links: [DiscoveredLink] = []
+    var onDownload: ((URL) -> Void)?
+
+    let webView: WKWebView
+    private var progressObservation: NSKeyValueObservation?
+
+    init() {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        config.allowsInlineMediaPlayback = true
+        webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = DownloadBrowser.userAgent
+        webView.allowsBackForwardNavigationGestures = true
+        progressObservation = webView.observe(\.estimatedProgress) { [weak self] view, _ in
+            Task { @MainActor in self?.progress = view.estimatedProgress }
+        }
+    }
+
+    func load(_ url: URL) {
+        webView.load(URLRequest(url: url))
+    }
+    func goBack() { webView.goBack() }
+    func goForward() { webView.goForward() }
+    func reload() { webView.reload() }
+
+    func syncState() {
+        title = webView.title ?? ""
+        currentURL = webView.url
+        address = webView.url?.absoluteString ?? ""
+        isLoading = webView.isLoading
+        canGoBack = webView.canGoBack
+        canGoForward = webView.canGoForward
+    }
+
+    /// Cookies for this host + UA, so the background task presents
+    /// the same session the browser had.
+    func headers(for url: URL) async -> [String: String] {
+        var headers = ["User-Agent": DownloadBrowser.userAgent]
+        let cookies = await webView.configuration.websiteDataStore
+            .httpCookieStore.allCookies()
+        let matching = cookies.filter { cookie in
+            guard let host = url.host else { return false }
+            let domain = cookie.domain.hasPrefix(".")
+                ? String(cookie.domain.dropFirst()) : cookie.domain
+            return host == domain || host.hasSuffix("." + domain)
+        }
+        if !matching.isEmpty {
+            headers["Cookie"] = matching
+                .map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        }
+        if let current = currentURL {
+            headers["Referer"] = current.absoluteString
+        }
+        return headers
+    }
+
+    /// Scan the loaded page for every link + media source.
+    func scanLinks() {
+        let js = """
+        (function() {
+          var seen = {}, out = [];
+          function add(href, label) {
+            if (!href || seen[href]) return;
+            if (!/^https?:/i.test(href)) return;
+            seen[href] = 1;
+            out.push({u: href, t: (label || '').trim().slice(0, 120)});
+          }
+          document.querySelectorAll('a[href]').forEach(function(a) {
+            add(a.href, a.innerText || a.title || '');
+          });
+          document.querySelectorAll('video[src], audio[src], source[src]')
+            .forEach(function(m) { add(m.src, ''); });
+          return JSON.stringify(out.slice(0, 300));
+        })()
+        """
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            guard let text = result as? String,
+                  let data = text.data(using: .utf8),
+                  let rows = try? JSONSerialization.jsonObject(with: data)
+                    as? [[String: String]] else { return }
+            let found = rows.compactMap { row -> DiscoveredLink? in
+                guard let raw = row["u"], let url = URL(string: raw) else { return nil }
+                return DiscoveredLink(url: url, label: row["t"] ?? "")
+            }
+            Task { @MainActor in self?.links = found }
+        }
+    }
+}
+
+struct WebView: UIViewRepresentable {
+    @ObservedObject var model: BrowserModel
+
+    func makeUIView(context: Context) -> WKWebView {
+        model.webView.navigationDelegate = context.coordinator
+        model.webView.uiDelegate = context.coordinator
+        return model.webView
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(model: model) }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        let model: BrowserModel
+        init(model: BrowserModel) { self.model = model }
+
+        /// Tapping a download link (download attribute / file type)
+        /// hands it to the background engine instead of navigating.
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            if let url = navigationAction.request.url,
+               navigationAction.shouldPerformDownload
+                || (navigationAction.navigationType == .linkActivated
+                    && DownloadBrowser.fileExtensions
+                        .contains(url.pathExtension.lowercased())) {
+                decisionHandler(.cancel)
+                Task { @MainActor in self.model.onDownload?(url) }
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        /// Server says "attachment" or a type WebKit cannot show:
+        /// that response IS the file — download it in background.
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationResponse: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            let http = navigationResponse.response as? HTTPURLResponse
+            let disposition = http?.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+            if !navigationResponse.canShowMIMEType
+                || disposition.lowercased().contains("attachment") {
+                decisionHandler(.cancel)
+                if let url = navigationResponse.response.url {
+                    Task { @MainActor in self.model.onDownload?(url) }
+                }
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            Task { @MainActor in self.model.syncState() }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            Task { @MainActor in
+                self.model.syncState()
+                self.model.scanLinks()
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
+                     withError error: Error) {
+            Task { @MainActor in self.model.syncState() }
+        }
+
+        /// target=_blank links load in the same view.
+        func webView(_ webView: WKWebView,
+                     createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction,
+                     windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if navigationAction.targetFrame == nil,
+               let url = navigationAction.request.url {
+                webView.load(URLRequest(url: url))
+            }
+            return nil
+        }
+    }
+}

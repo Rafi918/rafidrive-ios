@@ -21,6 +21,10 @@ struct RafiDriveUploaderApp: App {
                             .tabItem {
                                 Label("الرفع", systemImage: "arrow.up.circle.fill")
                             }
+                        DownloadView()
+                            .tabItem {
+                                Label("تنزيل", systemImage: "arrow.down.circle.fill")
+                            }
                         GalleryView()
                             .tabItem {
                                 Label("المعرض", systemImage: "photo.on.rectangle.angled")
@@ -58,9 +62,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
-        // Touch the engine early so the background session delegate is
-        // registered before iOS delivers pending completion events.
+        // Touch the engines early so the background session delegates
+        // are registered before iOS delivers pending completion events.
         _ = UploadEngine.shared
+        _ = DownloadEngine.shared
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: SharedConstants.refreshTaskID, using: nil) { task in
             // setTaskCompleted must be called exactly once: the
@@ -87,11 +92,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func application(_ application: UIApplication,
                      handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
-        guard identifier == SharedConstants.backgroundSessionID else {
+        switch identifier {
+        case SharedConstants.backgroundSessionID:
+            UploadEngine.shared.backgroundCompletionHandler = completionHandler
+        case DownloadEngine.sessionID:
+            DownloadEngine.shared.backgroundCompletionHandler = completionHandler
+        default:
             completionHandler()
-            return
         }
-        UploadEngine.shared.backgroundCompletionHandler = completionHandler
     }
 
     static func scheduleRefresh() {

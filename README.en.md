@@ -9,6 +9,19 @@ the Keychain.
 **English** · [العربية](README.md) — the Arabic README is the full,
 detailed document; this page is a summary.
 
+
+## Download tab
+
+Paste a link, open it in the in-app browser, pick a file from the
+page link list (every type, no exceptions), leave the app — the
+download finishes in the background, screen locked included. Large
+files on Range-capable servers split into up to 6 parallel segments
+on the same background session to beat per-connection throttling;
+research and limits in [`docs/DOWNLOAD_SPEED.md`](docs/DOWNLOAD_SPEED.md).
+Pause/resume/cancel, live speed + ETA, completion notification,
+save to vault or share/save to Files. Force-quit stops downloads
+until reopen, exactly like uploads.
+
 ## Screenshots
 
 <p align="center">
