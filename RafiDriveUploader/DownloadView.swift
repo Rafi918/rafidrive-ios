@@ -530,6 +530,11 @@ struct DownloadRow: View {
     }
 }
 
+private struct ReaderItem: Identifiable {
+    let text: String
+    var id: String { String(text.prefix(64)) }
+}
+
 private struct ShareItem: Identifiable {
     let url: URL
     var id: String { url.path }
@@ -611,6 +616,8 @@ struct BrowserSheet: View {
     @State private var queuedURLs: [URL] = []
     // Probe results live outside `pending` so updating them never
     // re-presents the alert mid-read.
+    @State private var addressText = ""
+    @State private var readerText: String?
     @State private var probeName: String?
     @State private var probeSize: Int64?
     @State private var isProbing = false
@@ -623,8 +630,27 @@ struct BrowserSheet: View {
                     ProgressView(value: model.progress)
                         .tint(Color.rafiAccent)
                 }
-                WebView(model: model)
-                    .ignoresSafeArea(edges: .bottom)
+                ZStack {
+                    WebView(model: model)
+                        .ignoresSafeArea(edges: .bottom)
+                    if let error = model.loadError {
+                        VStack(spacing: 12) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.system(size: 40))
+                                .foregroundStyle(LinearGradient.rafiGradient)
+                            Text(error).font(.headline)
+                                .multilineTextAlignment(.center)
+                            Button("حاول مرة ثانية") {
+                                model.loadError = nil
+                                model.reload()
+                            }
+                            .primaryButton()
+                        }
+                        .padding(24)
+                        .glassCard()
+                        .padding(32)
+                    }
+                }
             }
             .navigationTitle(model.title.isEmpty ? "المتصفح" : model.title)
             .navigationBarTitleDisplayMode(.inline)
@@ -643,6 +669,7 @@ struct BrowserSheet: View {
                     .disabled(!model.canGoForward)
                     Spacer()
                     Button {
+                        model.scanLinks()
                         showLinks = true
                     } label: {
                         Label("ملفات الصفحة (\(model.links.count))",
@@ -650,9 +677,41 @@ struct BrowserSheet: View {
                             .font(.subheadline.weight(.semibold))
                     }
                     Spacer()
-                    Button { model.reload() } label: {
-                        Image(systemName: "arrow.clockwise")
+                    if model.isLoading {
+                        Button { model.stop() } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .accessibilityLabel("إيقاف التحميل")
+                    } else {
+                        Button { model.reload() } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .accessibilityLabel("تحديث")
                     }
+                    Menu {
+                        Button("وضع القراءة", systemImage: "book.fill") {
+                            Task { readerText = await model.readerText() }
+                        }
+                        Button(model.desktopMode ? "نسخة الهاتف" : "نسخة الكمبيوتر",
+                               systemImage: "desktopcomputer") {
+                            model.toggleDesktop()
+                        }
+                        Button("بحث بالصفحة", systemImage: "magnifyingglass") {
+                            model.webView.findInteraction?
+                                .presentFindNavigator(showingReplace: false)
+                        }
+                        if let current = model.currentURL {
+                            Button("انسخ الرابط", systemImage: "doc.on.doc") {
+                                UIPasteboard.general.string = current.absoluteString
+                            }
+                            ShareLink(item: current) {
+                                Label("مشاركة", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("خيارات المتصفح")
                 }
             }
             .sheet(isPresented: $showLinks, onDismiss: {
@@ -674,12 +733,64 @@ struct BrowserSheet: View {
             } message: { item in
                 Text(confirmMessage(item))
             }
+            .alert(model.jsDialog?.message ?? "",
+                   isPresented: Binding(
+                       get: { model.jsDialog != nil },
+                       set: { if !$0 { model.jsDialog = nil } })) {
+                if model.jsDialog?.isConfirm == true {
+                    Button("موافق") {
+                        model.jsDialog?.completion(true); model.jsDialog = nil
+                    }
+                    Button("إلغاء", role: .cancel) {
+                        model.jsDialog?.completion(false); model.jsDialog = nil
+                    }
+                } else {
+                    Button("حسناً") {
+                        model.jsDialog?.completion(true); model.jsDialog = nil
+                    }
+                }
+            }
+            .sheet(item: Binding(
+                get: { readerText.map { ReaderItem(text: $0) } },
+                set: { readerText = $0?.text })) { item in
+                NavigationStack {
+                    ScrollView {
+                        Text(item.text.isEmpty
+                             ? "ما لكيت نصاً للقراءة بهذه الصفحة" : item.text)
+                            .font(.body)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(20)
+                            .textSelection(.enabled)
+                    }
+                    .navigationTitle("وضع القراءة")
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+            }
             .sensoryFeedback(.success, trigger: startedCount)
             .onAppear {
                 model.onDownload = { url in requestDownload([url]) }
+                addressText = initialURL.absoluteString
                 model.load(initialURL)
             }
+            .onChange(of: model.address) { _, new in
+                if !new.isEmpty { addressText = new }
+            }
         }
+    }
+
+    private func goAddress() {
+        var text = addressText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        if text.contains(" ") || !text.contains(".") {
+            let q = text.addingPercentEncoding(
+                withAllowedCharacters: .urlQueryAllowed) ?? text
+            if let url = URL(string: "https://duckduckgo.com/?q=\(q)") {
+                model.load(url)
+            }
+            return
+        }
+        if !text.lowercased().hasPrefix("http") { text = "https://" + text }
+        if let url = URL(string: text) { model.load(url) }
     }
 
     private var addressBar: some View {
@@ -687,11 +798,13 @@ struct BrowserSheet: View {
             Image(systemName: "lock.fill")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Text(model.address)
+            TextField("ابحث أو حط رابط", text: $addressText)
                 .font(.footnote)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
+                .submitLabel(.go)
+                .onSubmit { goAddress() }
                 .environment(\.layoutDirection, .leftToRight)
             if let current = model.currentURL {
                 Button {
@@ -891,25 +1004,112 @@ final class BrowserModel: ObservableObject {
     @Published var canGoBack = false
     @Published var canGoForward = false
     @Published var links: [DiscoveredLink] = []
+    @Published var loadError: String?
+    @Published var jsDialog: JSDialog?
+    @Published var desktopMode = false
     var onDownload: ((URL) -> Void)?
+
+    struct JSDialog: Identifiable {
+        let id = UUID()
+        let message: String
+        let isConfirm: Bool
+        let completion: (Bool) -> Void
+    }
 
     let webView: WKWebView
     private var progressObservation: NSKeyValueObservation?
+    private var urlObservation: NSKeyValueObservation?
+    private var lastScannedURL: URL?
 
     init() {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.preferences.isElementFullscreenEnabled = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.upgradeKnownHostsToHTTPS = true
         webView = WKWebView(frame: .zero, configuration: config)
         webView.customUserAgent = DownloadBrowser.userAgent
         webView.allowsBackForwardNavigationGestures = true
+        webView.allowsLinkPreview = true
+        webView.scrollView.keyboardDismissMode = .onDrag
+        webView.isFindInteractionEnabled = true
+        webView.underPageBackgroundColor = .black
+        let refresh = UIRefreshControl()
+        refresh.addTarget(self, action: #selector(pullRefresh), for: .valueChanged)
+        webView.scrollView.refreshControl = refresh
         progressObservation = webView.observe(\.estimatedProgress) { [weak self] view, _ in
-            Task { @MainActor in self?.progress = view.estimatedProgress }
+            Task { @MainActor in
+                self?.progress = view.estimatedProgress
+                self?.isLoading = view.isLoading
+            }
+        }
+        Self.installAdBlock(on: config)
+        // SPA route changes (pushState) never fire didFinish, but
+        // KVO on url does — rescan so «ملفات الصفحة» stays true.
+        urlObservation = webView.observe(\.url) { [weak self] view, _ in
+            Task { @MainActor in
+                guard let self, view.url != self.lastScannedURL else { return }
+                self.lastScannedURL = view.url
+                self.syncState()
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                if view.url == self.lastScannedURL { self.scanLinks() }
+            }
         }
     }
 
+    /// Light, safe ad/tracker blocking: a short known-host list.
+    /// Compiled once by WebKit; never blocks page content itself.
+    private static func installAdBlock(on config: WKWebViewConfiguration) {
+        let hosts = ["doubleclick.net", "googlesyndication.com",
+                     "googleadservices.com", "adservice.google.com",
+                     "pagead2.googlesyndication.com", "amazon-adsystem.com",
+                     "ads.yahoo.com", "scorecardresearch.com",
+                     "outbrain.com", "taboola.com", "popads.net",
+                     "propellerads.com", "adsterra.com", "exoclick.com"]
+        let rules = hosts.map {
+            "{\"trigger\":{\"url-filter\":\"^https?://([^/]+\\.)?\($0.replacingOccurrences(of: ".", with: "\\\\."))/\"},\"action\":{\"type\":\"block\"}}"
+        }.joined(separator: ",")
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "rafidrive-light-ads",
+            encodedContentRuleList: "[\(rules)]") { list, _ in
+            if let list { config.userContentController.add(list) }
+        }
+    }
+
+    @objc private func pullRefresh() {
+        webView.reload()
+        webView.scrollView.refreshControl?.endRefreshing()
+    }
+
     func load(_ url: URL) {
+        loadError = nil
         webView.load(URLRequest(url: url))
+    }
+    func stop() { webView.stopLoading(); isLoading = false }
+    func toggleDesktop() {
+        desktopMode.toggle()
+        webView.customUserAgent = desktopMode
+            ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+              + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+              + "Version/17.0 Safari/605.1.15"
+            : DownloadBrowser.userAgent
+        webView.reload()
+    }
+    func find(_ text: String) {
+        guard !text.isEmpty else { return }
+        webView.find(text, configuration: WKFindConfiguration()) { _ in }
+    }
+    /// Reader mode: pull the article text out, clean and calm.
+    func readerText() async -> String {
+        let js = """
+        (function(){var el=document.querySelector('article,main,[role=main]')||document.body;
+        var t=(el.innerText||'').replace(/\\n{3,}/g,'\\n\\n').trim();
+        return t.slice(0,60000);})()
+        """
+        let result = try? await webView.evaluateJavaScript(js)
+        return (result as? String) ?? ""
     }
     func goBack() { webView.goBack() }
     func goForward() { webView.goForward() }
@@ -990,6 +1190,12 @@ struct WebView: UIViewRepresentable {
 
     func updateUIView(_ view: WKWebView, context: Context) {}
 
+    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        view.stopLoading()
+        view.navigationDelegate = nil
+        view.uiDelegate = nil
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator(model: model) }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
@@ -1037,6 +1243,7 @@ struct WebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             Task { @MainActor in
+                self.model.loadError = nil
                 self.model.syncState()
                 self.model.scanLinks()
             }
@@ -1044,7 +1251,70 @@ struct WebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
                      withError error: Error) {
-            Task { @MainActor in self.model.syncState() }
+            report(error)
+        }
+
+        /// The commonest silent freeze: provisional failure (no net,
+        /// DNS, TLS) never reached didFail, so the spinner spun
+        /// forever with no message. Now: clear Arabic + retry.
+        func webView(_ webView: WKWebView,
+                     didFailProvisionalNavigation navigation: WKNavigation!,
+                     withError error: Error) {
+            report(error)
+        }
+
+        private func report(_ error: Error) {
+            let ns = error as NSError
+            // Cancelled = user tapped a download / stopped: not an error.
+            guard ns.code != NSURLErrorCancelled else { return }
+            let message: String
+            switch ns.code {
+            case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost:
+                message = "لا اتصال بالنت — تحقق وارجع حاول"
+            case NSURLErrorTimedOut:
+                message = "الموقع تأخر هواي وما رد"
+            case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+                message = "ما لكيت هذا الموقع — تحقق من الرابط"
+            case NSURLErrorSecureConnectionFailed,
+                 NSURLErrorServerCertificateUntrusted:
+                message = "اتصال الموقع مو آمن، وقفته لحمايتك"
+            default:
+                message = "ما انفتحت الصفحة — حاول مرة ثانية"
+            }
+            Task { @MainActor in
+                self.model.loadError = message
+                self.model.syncState()
+            }
+        }
+
+        /// JS alert/confirm: without these, sites that call them
+        /// freeze silently — a classic in-app-browser defect.
+        func webView(_ webView: WKWebView,
+                     runJavaScriptAlertPanelWithMessage message: String,
+                     initiatedByFrame frame: WKFrameInfo,
+                     completionHandler: @escaping () -> Void) {
+            Task { @MainActor in
+                self.model.jsDialog = BrowserModel.JSDialog(
+                    message: message, isConfirm: false) { _ in completionHandler() }
+            }
+        }
+
+        func webView(_ webView: WKWebView,
+                     runJavaScriptConfirmPanelWithMessage message: String,
+                     initiatedByFrame frame: WKFrameInfo,
+                     completionHandler: @escaping (Bool) -> Void) {
+            Task { @MainActor in
+                self.model.jsDialog = BrowserModel.JSDialog(
+                    message: message, isConfirm: true, completion: completionHandler)
+            }
+        }
+
+        func webView(_ webView: WKWebView,
+                     requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                     initiatedByFrame frame: WKFrameInfo,
+                     type: WKMediaCaptureType,
+                     decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+            decisionHandler(.deny)
         }
 
         /// target=_blank links load in the same view.
@@ -1054,7 +1324,13 @@ struct WebView: UIViewRepresentable {
                      windowFeatures: WKWindowFeatures) -> WKWebView? {
             if navigationAction.targetFrame == nil,
                let url = navigationAction.request.url {
-                webView.load(URLRequest(url: url))
+                if navigationAction.shouldPerformDownload
+                    || DownloadBrowser.fileExtensions
+                        .contains(url.pathExtension.lowercased()) {
+                    Task { @MainActor in self.model.onDownload?(url) }
+                } else {
+                    webView.load(URLRequest(url: url))
+                }
             }
             return nil
         }
