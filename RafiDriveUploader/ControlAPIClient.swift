@@ -111,6 +111,32 @@ struct ControlAPIClient {
         }
     }
 
+    /// One-time 6-digit pairing code -> scoped token. The token
+    /// itself never travels through chat; Rafi types only the code.
+    static func pair(base: String, code: String) async throws -> String {
+        let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
+        guard let url = URL(string: "\(trimmed)/control/pair") else {
+            throw APIError.badURL
+        }
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("application/json",
+                         forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(
+            withJSONObject: ["code": code])
+        let client = ControlAPIClient()
+        let (data, response) = try await client.session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        struct PairBody: Decodable { let ok: Bool?; let token: String?
+                                     let error: String? }
+        let body = try? JSONDecoder().decode(PairBody.self, from: data)
+        guard status == 200, let token = body?.token,
+              ControlEndpointValidator.isValidToken(token) else {
+            throw APIError.http(status, body?.error ?? "رمز الاقتران غير صالح")
+        }
+        return token
+    }
+
     func warmup(sessionID: String, source: String) async throws -> Response {
         try await post(path: "control/warmup",
                        body: ["session_id": sessionID, "source": source],

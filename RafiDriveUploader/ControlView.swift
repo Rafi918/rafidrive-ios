@@ -250,7 +250,7 @@ struct ControlSettingsView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .environment(\.layoutDirection, .leftToRight)
-                    SecureField(hasToken ? "التوكن محفوظ — فارغ للإبقاء" : "التوكن",
+                    SecureField(hasToken ? "مقترن — فارغ للإبقاء" : "رمز الاقتران (٦ أرقام)",
                                 text: $token)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -317,14 +317,39 @@ struct ControlSettingsView: View {
             return
         }
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanToken.isEmpty &&
+        let isPairingCode = cleanToken.count == 6 &&
+            cleanToken.allSatisfy(\.isNumber)
+        if !cleanToken.isEmpty && !isPairingCode &&
             !ControlEndpointValidator.isValidToken(cleanToken) {
-            saveError = "التوكن غير صالح"
+            saveError = "أدخل رمز الاقتران من ٦ أرقام"
+            return
+        }
+        if isPairingCode {
+            guard !base.isEmpty else {
+                saveError = "أدخل رابط التحكم أولاً"
+                return
+            }
+            saveError = "جارٍ الاقتران…"
+            Task { @MainActor in
+                do {
+                    let exchanged = try await ControlAPIClient.pair(
+                        base: base, code: cleanToken)
+                    ControlKeychain.baseURL = base
+                    ControlKeychain.token = exchanged
+                    finishSave()
+                } catch {
+                    saveError = "فشل الاقتران: تأكد من الرابط والرمز والواي فاي"
+                }
+            }
             return
         }
         saveError = ""
         ControlKeychain.baseURL = base.isEmpty ? nil : base
         if !cleanToken.isEmpty { ControlKeychain.token = cleanToken }
+        finishSave()
+    }
+
+    private func finishSave() {
         let cleanGroq = groqKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanGroq.isEmpty { ControlKeychain.groqKey = cleanGroq }
         UserDefaults.standard.set(
