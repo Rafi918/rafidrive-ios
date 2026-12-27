@@ -94,3 +94,4 @@ inspected line by line before adoption.
 - Pairing handshake, screen capture, Groq latency: scaffolding only.
 
 <!-- build trigger 2026-12-27: run 29 cancelled in queue, no runner assigned -->
+<!-- build trigger retry 2: run 30 also cancelled in queue -->
