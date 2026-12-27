@@ -17,6 +17,12 @@ final class ControlSpeech: ObservableObject {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var autoStop: DispatchWorkItem?
+    /// Continuous mode: emit each utterance after 1.4s of silence,
+    /// keep listening until stopped. Stop words handled by session.
+    var onUtterance: ((String) -> Void)?
+    private(set) var continuous = false
+    private var silenceTimer: DispatchWorkItem?
+    private var lastEmitted = "" 
 
     func requestPermissions() async -> Bool {
         let speechOK = await withCheckedContinuation { continuation in
@@ -31,6 +37,18 @@ final class ControlSpeech: ObservableObject {
         let micOK = await AVAudioApplication.requestRecordPermission()
         if !micOK { errorText = "لا إذن للميكروفون" }
         return micOK
+    }
+
+    func startContinuous() async {
+        continuous = true
+        await start()
+        if !isListening { continuous = false }
+    }
+
+    func stopContinuous() {
+        continuous = false
+        silenceTimer?.cancel()
+        teardown()
     }
 
     func start() async {
@@ -89,7 +107,7 @@ final class ControlSpeech: ObservableObject {
             Task { @MainActor in self?.teardown() }
         }
         autoStop = stopItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 90,
+        DispatchQueue.main.asyncAfter(deadline: .now() + (continuous ? 1800 : 90),
                                       execute: stopItem)
         task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor in
@@ -97,10 +115,60 @@ final class ControlSpeech: ObservableObject {
                 if let result {
                     self.transcript = String(
                         result.bestTranscription.formattedString.prefix(2000))
+                    if self.continuous { self.armSilenceTimer() }
                 }
                 if error != nil || result?.isFinal == true {
-                    self.isListening = false
+                    if self.continuous {
+                        self.restartRecognition()
+                    } else {
+                        self.isListening = false
+                    }
                 }
+            }
+        }
+    }
+
+    private func armSilenceTimer() {
+        silenceTimer?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor in self?.emitUtterance() }
+        }
+        silenceTimer = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4,
+                                      execute: item)
+    }
+
+    private func emitUtterance() {
+        let text = transcript.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard continuous, !text.isEmpty, text != lastEmitted else {
+            return
+        }
+        lastEmitted = text
+        transcript = ""
+        restartRecognition()
+        onUtterance?(text)
+    }
+
+    private func restartRecognition() {
+        guard continuous, audioEngine.isRunning,
+              let recognizer else { return }
+        task?.cancel()
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.requiresOnDeviceRecognition = true
+        self.request = request
+        task = recognizer.recognitionTask(with: request) {
+            [weak self] result, error in
+            Task { @MainActor in
+                guard let self, self.continuous else { return }
+                if let result {
+                    self.transcript = String(
+                        result.bestTranscription.formattedString
+                            .prefix(2000))
+                    self.armSilenceTimer()
+                }
+                if error != nil { self.restartRecognition() }
             }
         }
     }

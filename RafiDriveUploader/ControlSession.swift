@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// One control session: warmup overlaps dictation, then the command
 /// goes to the Kali/relay endpoint. Shared so the tab, the App
@@ -17,6 +18,11 @@ final class ControlSession: ObservableObject {
     private var sessionID = UUID().uuidString
     private var lastCommand = ""
     private var workTask: Task<Void, Never>?
+    @Published private(set) var continuousActive = false
+    private var silenceWatchdog: Task<Void, Never>?
+    private var commandChain: Task<Void, Never>?
+    static let stopWords: Set<String> = [
+        "كافي", "خلص", "انتهى", "بس كافي", "وقف الاستماع", "إيقاف الاستماع"]
 
     private init() {}
 
@@ -94,6 +100,71 @@ final class ControlSession: ObservableObject {
                        succeeded: false)
                 state = .failed(Self.friendly(error))
             }
+        }
+    }
+
+    /// Continuous session: warmup once, then listen -> execute ->
+    /// listen until a stop word or 30s of silence. Each command
+    /// acked with a haptic + the Arabic result line.
+    func startContinuous(speech: ControlSpeech) {
+        guard !continuousActive else { return }
+        continuousActive = true
+        warmup(source: "continuous")
+        speech.onUtterance = { [weak self, weak speech] text in
+            guard let self, let speech else { return }
+            let clean = text.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if Self.stopWords.contains(clean) {
+                self.stopContinuous(speech: speech)
+                self.state = .done("تمام، وقفت الاستماع")
+                return
+            }
+            self.armSilenceWatchdog(speech: speech)
+            let previous = self.commandChain
+            self.commandChain = Task { @MainActor in
+                await previous?.value
+                await self.sendAndWait(command: clean,
+                                       source: "continuous")
+                UINotificationFeedbackGenerator()
+                    .notificationOccurred(.success)
+            }
+        }
+        armSilenceWatchdog(speech: speech)
+        Task { await speech.startContinuous() }
+    }
+
+    func stopContinuous(speech: ControlSpeech) {
+        continuousActive = false
+        silenceWatchdog?.cancel()
+        speech.onUtterance = nil
+        speech.stopContinuous()
+    }
+
+    private func armSilenceWatchdog(speech: ControlSpeech) {
+        silenceWatchdog?.cancel()
+        silenceWatchdog = Task { @MainActor [weak self, weak speech] in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard let self, let speech, self.continuousActive,
+                  !Task.isCancelled else { return }
+            self.stopContinuous(speech: speech)
+            self.state = .done("وقفت الاستماع لعدم وجود أوامر")
+        }
+    }
+
+    func sendAndWait(command raw: String, source: String) async {
+        let command = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !command.isEmpty else { return }
+        lastCommand = command
+        state = .sending
+        do {
+            let response = try await client.command(
+                sessionID: sessionID, source: source, text: command)
+            await handle(response, command: command)
+        } catch {
+            record(command: command, outcome: Self.friendly(error),
+                   succeeded: false)
+            state = .failed(Self.friendly(error))
         }
     }
 

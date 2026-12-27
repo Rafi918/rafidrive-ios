@@ -48,6 +48,7 @@ struct ControlAPIClient {
             let status: String?
             let answer: String?
             let error: String?
+            let message: String?
         }
 
         /// Server said the command itself failed (scoped API shape
@@ -55,13 +56,13 @@ struct ControlAPIClient {
         var failureLine: String? {
             if ok == false { return error ?? "تعذّر التنفيذ" }
             if result?.ok == false {
-                return result?.error ?? result?.status ?? "تعذّر التنفيذ"
+                return result?.message ?? result?.error ?? "تعذّر التنفيذ"
             }
             return nil
         }
 
         var displayLine: String {
-            message ?? result?.answer ?? result?.status ?? status ?? "تم"
+            message ?? result?.message ?? result?.answer ?? "تم"
         }
 
         struct ConfirmationPayload: Decodable {

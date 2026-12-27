@@ -21,6 +21,7 @@ struct ControlView: View {
                         statusPill
                         transcriptCard
                         micButton
+                        continuousButton
                         typedRow
                         if !session.history.isEmpty {
                             historySection
@@ -61,7 +62,7 @@ struct ControlView: View {
             Text("تحكم")
                 .font(.largeTitle.bold())
                 .foregroundStyle(LinearGradient.rafiGradient)
-            Text("اضغط وكلّم، وينفّذ")
+            Text("اضغط وكلّم، أو فعّل الوضع المستمر وضل احجي")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
@@ -164,6 +165,28 @@ struct ControlView: View {
         )
         .accessibilityLabel("اضغط مطوّلاً وتكلّم")
         .accessibilityAddTraits(.isButton)
+    }
+
+    private var continuousButton: some View {
+        Button {
+            if session.continuousActive {
+                session.stopContinuous(speech: speech)
+            } else {
+                UIImpactFeedbackGenerator(style: .medium)
+                    .impactOccurred()
+                session.startContinuous(speech: speech)
+            }
+        } label: {
+            Label(session.continuousActive
+                  ? "إيقاف الوضع المستمر" : "وضع مستمر: احجي وينفّذ",
+                  systemImage: session.continuousActive
+                  ? "stop.circle.fill" : "waveform.circle.fill")
+                .font(.headline)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(session.continuousActive ? .red : Color.rafiViolet)
     }
 
     private var typedRow: some View {
