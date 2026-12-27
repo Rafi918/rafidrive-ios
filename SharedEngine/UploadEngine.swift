@@ -63,6 +63,9 @@ final class UploadEngine: NSObject, ObservableObject {
     /// Throttles progress publishing from didSendBodyData (see there).
     private var lastProgressPublish = Date.distantPast
     private var persistSoonTask: Task<Void, Never>?
+    /// In-flight server verification polls, so the watchdog cannot
+    /// stack a second exists/files request for the same item.
+    private var verifyingInFlight: Set<UUID> = []
     /// Why a queued item is not moving yet, short Arabic for its row.
     /// Recomputed on every processQueue + watchdog tick. A queued row
     /// must never show a bare «بالانتظار» with no reason: the gates
@@ -219,7 +222,12 @@ final class UploadEngine: NSObject, ObservableObject {
         // An explicit resume means "now": auto-backup gates must not
         // silently re-hold the item the user just restarted.
         gateOverrides.insert(id)
-        updateItem(id) { $0.state = .queued; $0.retryCount = 0; $0.errorMessage = nil }
+        updateItem(id) {
+            $0.state = .queued
+            $0.retryCount = 0
+            $0.errorMessage = nil
+            $0.awaitingVerification = nil
+        }
         persist()
         processQueue()
     }
@@ -360,14 +368,25 @@ final class UploadEngine: NSObject, ObservableObject {
                     self.updateItem(meta.itemID) { $0.state = .uploading }
                 }
                 let liveItemIDs = Set(self.inflight.values.map { $0.itemID })
+                var verifyIDs: [UUID] = []
                 for index in self.items.indices
                 where self.items[index].state == .uploading
                     && !liveItemIDs.contains(self.items[index].id)
                     && !self.activeItemIDs.contains(self.items[index].id) {
-                    self.items[index].state = .queued
+                    if self.items[index].awaitingVerification == true {
+                        // Transfer already finished; resume verification
+                        // instead of re-uploading and deleting nothing.
+                        self.activeItemIDs.insert(self.items[index].id)
+                        verifyIDs.append(self.items[index].id)
+                    } else {
+                        self.items[index].state = .queued
+                    }
                 }
                 self.persist()
                 if self.hasActiveWork { self.startLiveActivityIfNeeded() }
+                for id in verifyIDs {
+                    Task { await self.verifyStored(id) }
+                }
                 self.processQueue()
             }
         }
@@ -507,11 +526,13 @@ final class UploadEngine: NSObject, ObservableObject {
                     reasons[item.id] = "يبدأ هسه…"
                 }
             case .uploading:
-                // Hashing/ping/exists/init phase: no background task
-                // exists yet and bytes are still 0 — say so instead
-                // of looking frozen at 0%.
-                if item.bytesSent == 0,
+                if item.awaitingVerification == true {
+                    reasons[item.id] = "يتوثّق على الخادم…"
+                } else if item.bytesSent == 0,
                    !inflight.values.contains(where: { $0.itemID == item.id }) {
+                    // Hashing/ping/exists/init phase: no background task
+                    // exists yet and bytes are still 0 — say so instead
+                    // of looking frozen at 0%.
                     reasons[item.id] = "يجهّز الرفع…"
                 }
             default:
@@ -601,6 +622,14 @@ final class UploadEngine: NSObject, ObservableObject {
             if item.state == .queued, activeItemIDs.contains(item.id) {
                 activeItemIDs.remove(item.id)
             } else if item.state == .uploading,
+                      item.awaitingVerification == true {
+                // Transfer finished; keep polling verification. The
+                // local inbox copy stays until the vault confirms.
+                if !activeItemIDs.contains(item.id) {
+                    activeItemIDs.insert(item.id)
+                }
+                Task { await self.verifyStored(item.id) }
+            } else if item.state == .uploading,
                       activeItemIDs.contains(item.id),
                       !slicingInFlight.contains(item.id),
                       (pendingChunkOffsets[item.id]?.isEmpty ?? true),
@@ -630,6 +659,10 @@ final class UploadEngine: NSObject, ObservableObject {
     private func startUpload(itemID: UUID) async {
         guard let item = items.first(where: { $0.id == itemID }),
               item.state == .uploading, activeItemIDs.contains(itemID) else { return }
+        if item.awaitingVerification == true {
+            await verifyStored(itemID)
+            return
+        }
         let generation = scheduleGeneration[itemID] ?? 0
         guard let token = KeychainStore.appToken, !token.isEmpty else {
             fail(itemID, message: APIError.notConfigured.localizedDescription, retryable: false)
@@ -912,12 +945,12 @@ final class UploadEngine: NSObject, ObservableObject {
         guard let item = items.first(where: { $0.id == itemID }),
               item.state == .uploading, let uploadID = item.uploadID else { return }
         do {
-            try await APIClient.complete(base: base, token: token, uploadID: uploadID)
+            let jobID = try await APIClient.complete(base: base, token: token, uploadID: uploadID)
             // Paused/removed while completing: server has the file,
             // but do not delete the local copy or override the user.
             // Resume re-runs status+complete idempotently.
             guard isStillActive(itemID) else { return }
-            markDone(itemID)
+            beginVerification(itemID, jobID: jobID)
         } catch let error as APIError {
             // 404 here usually means the server forgot the upload (restart /
             // expiry): drop upload_id so the retry starts a fresh init.
@@ -941,6 +974,9 @@ final class UploadEngine: NSObject, ObservableObject {
             $0.errorMessage = nil
         }
         deleteLocalFiles(for: item)
+        if let assetID = item.sourceAssetID {
+            BackupAssetStore.markCompleted(assetID)
+        }
         activeItemIDs.remove(itemID)
         gateOverrides.remove(itemID)
         lastProgressAt[itemID] = nil
@@ -951,6 +987,70 @@ final class UploadEngine: NSObject, ObservableObject {
         processQueue()
     }
 
+    /// Transfer finished and the server accepted the job. Keep the
+    /// inbox copy until `/api/app/exists` or the files list reports
+    /// the file as verified — `complete` only queues encrypt/verify.
+    private func beginVerification(_ itemID: UUID, jobID: String?) {
+        guard let item = items.first(where: { $0.id == itemID }),
+              item.state == .uploading else { return }
+        updateItem(itemID) {
+            $0.awaitingVerification = true
+            $0.serverJobID = jobID ?? $0.serverJobID
+            $0.bytesSent = $0.size
+            $0.errorMessage = nil
+        }
+        lastProgressAt[itemID] = Date()
+        persist()
+        refreshWaitReasons()
+        Task { await verifyStored(itemID) }
+    }
+
+    private func verifyStored(_ itemID: UUID) async {
+        guard let item = items.first(where: { $0.id == itemID }),
+              item.state == .uploading,
+              item.awaitingVerification == true else { return }
+        guard !verifyingInFlight.contains(itemID) else { return }
+        verifyingInFlight.insert(itemID)
+        defer { verifyingInFlight.remove(itemID) }
+        guard let token = KeychainStore.appToken, !token.isEmpty else { return }
+        do {
+            let resolved = try await resolveBase()
+            var exists = false
+            if let hash = item.contentHash {
+                exists = await APIClient.existsOnServer(
+                    base: resolved.base, token: token, hash: hash, size: item.size)
+            }
+            var listed: [(name: String, folder: String, size: Int64, verified: Bool)] = []
+            if !exists, let remote = try? await APIClient.fetchFiles(
+                base: resolved.base, token: token) {
+                listed = remote.files.map {
+                    (name: $0.name, folder: $0.folder, size: $0.size, verified: $0.verified)
+                }
+            }
+            guard items.first(where: { $0.id == itemID })?.awaitingVerification == true,
+                  items.first(where: { $0.id == itemID })?.state == .uploading
+            else { return }
+            if UploadVerification.isConfirmed(
+                hash: item.contentHash, existsOnServer: exists, files: listed,
+                itemName: item.name, itemFolder: item.folder, itemSize: item.size) {
+                markDone(itemID)
+                return
+            }
+            // Still unverified: keep the local copy and try again on
+            // the next watchdog tick. A long stall becomes a retryable
+            // failure so the user can resume without losing the file.
+            if let started = lastProgressAt[itemID],
+               Date().timeIntervalSince(started) > 30 * 60 {
+                fail(itemID, message: "الخادم لم يوثّق الملف بعد", retryable: true)
+            }
+        } catch {
+            if let started = lastProgressAt[itemID],
+               Date().timeIntervalSince(started) > 30 * 60 {
+                fail(itemID, message: APIClient.friendly(error), retryable: true)
+            }
+        }
+    }
+
     private func markDone(_ itemID: UUID) {
         guard let item = items.first(where: { $0.id == itemID }),
               item.state == .uploading else { return }
@@ -958,8 +1058,13 @@ final class UploadEngine: NSObject, ObservableObject {
             $0.state = .done
             $0.bytesSent = $0.size
             $0.errorMessage = nil
+            $0.awaitingVerification = nil
+            $0.serverJobID = nil
         }
         deleteLocalFiles(for: item)
+        if let assetID = item.sourceAssetID {
+            BackupAssetStore.markCompleted(assetID)
+        }
         activeItemIDs.remove(itemID)
         if let hash = item.contentHash {
             UploadedRegistry.record(hash: hash, name: item.name, size: item.size)
@@ -1014,6 +1119,7 @@ final class UploadEngine: NSObject, ObservableObject {
                 $0.state = .queued
                 $0.retryCount = attempt
                 $0.errorMessage = message
+                $0.awaitingVerification = nil
                 if !$0.isChunked { $0.bytesSent = 0 }
             }
             persist()
@@ -1024,7 +1130,11 @@ final class UploadEngine: NSObject, ObservableObject {
             gateOverrides.remove(itemID)
             lastProgressAt[itemID] = nil
             clearSpeed(itemID)
-            updateItem(itemID) { $0.state = .failed; $0.errorMessage = message }
+            updateItem(itemID) {
+                $0.state = .failed
+                $0.errorMessage = message
+                $0.awaitingVerification = nil
+            }
             persist()
             notifyFailure(name: item.name)
             updateLiveActivity(force: true)
@@ -1118,7 +1228,7 @@ final class UploadEngine: NSObject, ObservableObject {
         mutate(&items[index])
     }
 
-    private func persist() { QueueStore.save(items) }
+    private func persist() { items = QueueStore.save(items) }
 
     /// Coalesced persist for high-frequency progress state (chunk
     /// acknowledgements): encoding + coordinated atomic write of the
@@ -1333,7 +1443,8 @@ extension UploadEngine: URLSessionTaskDelegate, URLSessionDataDelegate {
 
             if error == nil, let statusCode, (200..<300).contains(statusCode) {
                 if meta.kind == .oneShot {
-                    self.markDone(meta.itemID)
+                    let jobID = APIClient.jobID(fromOneShotBody: body)
+                    self.beginVerification(meta.itemID, jobID: jobID)
                 } else {
                     if let name = meta.chunkFileName { self.deleteChunkFile(name) }
                     self.lastProgressAt[meta.itemID] = Date()

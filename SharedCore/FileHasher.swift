@@ -177,3 +177,109 @@ enum AutoBackupStore {
         }
     }
 }
+
+/// Per-asset auto-backup state. The watermark remains a scan cursor
+/// for newly seen library items; completion is recorded only after
+/// the server verifies the upload, so a failed or removed item is
+/// retried on the next scan. Old installs have empty sets and keep
+/// using the stored watermark, so the existing library is not
+/// re-uploaded by surprise.
+enum BackupAssetStore {
+    struct State: Codable, Equatable {
+        var pending: [String] = []
+        var completed: [String] = []
+    }
+
+    private static let lock = NSLock()
+    private static var cached: State?
+
+    private static var fileURL: URL? {
+        SharedConstants.storageBaseURL.appendingPathComponent("backup-assets.json")
+    }
+
+    static func isCompleted(_ assetID: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return Set(loadLocked().completed).contains(assetID)
+    }
+
+    static func isPending(_ assetID: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return Set(loadLocked().pending).contains(assetID)
+    }
+
+    static func pendingIDs() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return loadLocked().pending
+    }
+
+    static func markPending(_ assetID: String) {
+        guard !assetID.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        var state = loadLocked()
+        if !state.pending.contains(assetID) { state.pending.append(assetID) }
+        state.completed.removeAll { $0 == assetID }
+        saveLocked(state)
+    }
+
+    static func markCompleted(_ assetID: String) {
+        guard !assetID.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        var state = loadLocked()
+        state.pending.removeAll { $0 == assetID }
+        if !state.completed.contains(assetID) { state.completed.append(assetID) }
+        saveLocked(state)
+    }
+
+    /// Scan decision for one library asset. Pure so tests can cover
+    /// retry-after-remove without PhotoKit.
+    static func shouldEnqueue(assetID: String, completed: Set<String>,
+                              pending: Set<String>, queuedAssetIDs: Set<String>) -> Bool {
+        if completed.contains(assetID) { return false }
+        if queuedAssetIDs.contains(assetID) { return false }
+        // New asset, or pending after a failed/removed upload: enqueue.
+        if pending.contains(assetID) { return true }
+        return true
+    }
+
+    private static func loadLocked() -> State {
+        if let cached { return cached }
+        guard let url = fileURL,
+              let data = try? Data(contentsOf: url),
+              let state = try? JSONDecoder().decode(State.self, from: data)
+        else {
+            cached = State()
+            return State()
+        }
+        cached = state
+        return state
+    }
+
+    private static func saveLocked(_ state: State) {
+        cached = state
+        guard let url = fileURL,
+              let data = try? JSONEncoder().encode(state) else { return }
+        var coordinationError: NSError?
+        NSFileCoordinator().coordinate(writingItemAt: url, options: .forReplacing,
+                                       error: &coordinationError) { coordinatedURL in
+            try? data.write(to: coordinatedURL, options: .atomic)
+        }
+    }
+}
+
+/// Client-side confirmation that the vault actually stored a file.
+/// `complete` only means the server accepted a job; `/api/app/exists`
+/// and the files list report `verified` after the vault hash-checks
+/// the stored bytes.
+enum UploadVerification {
+    static func isConfirmed(hash: String?, existsOnServer: Bool,
+                            files: [(name: String, folder: String, size: Int64, verified: Bool)],
+                            itemName: String, itemFolder: String, itemSize: Int64) -> Bool {
+        if hash != nil, existsOnServer { return true }
+        return files.contains { file in
+            file.verified
+                && file.size == itemSize
+                && file.name == itemName
+                && (itemFolder.isEmpty || file.folder == itemFolder)
+        }
+    }
+}

@@ -4,6 +4,8 @@ name: Build unsigned IPA
   push:
     branches: [main]
     tags: ["v*"]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -11,17 +13,22 @@ permissions:
 
 jobs:
   build:
-    name: Build (Xcode 27.2, unsigned)
-    runs-on: xcode-27
+    name: Build (Xcode 26, unsigned)
+    # macos-26 is the GitHub-hosted image that matches this project's
+    # Xcode 26+ / iOS 26 SDK requirement. The previous xcode-27 label
+    # repeatedly sat unassigned for 15 minutes and was cancelled.
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Select Xcode 27.2
+      - name: Select Xcode 26
         run: |
           set -euo pipefail
-          if [ -d /Applications/Xcode_27.2.app ]; then
-            sudo xcode-select -s /Applications/Xcode_27.2.app
+          if [ -d /Applications/Xcode_26.6.app ]; then
+            sudo xcode-select -s /Applications/Xcode_26.6.app
+          elif [ -d /Applications/Xcode.app ]; then
+            sudo xcode-select -s /Applications/Xcode.app
           fi
           xcodebuild -version
       - name: Install XcodeGen
@@ -34,6 +41,8 @@ jobs:
           set -euo pipefail
           python3 -m pip install --quiet pillow || python3 -m pip install --quiet --break-system-packages pillow
           python3 scripts/generate_icon.py
+      - name: Reliability unit checks
+        run: python3 scripts/test_reliability.py
       - name: Generate Xcode project
         run: |
           set -euo pipefail

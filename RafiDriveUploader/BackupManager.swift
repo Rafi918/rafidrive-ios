@@ -106,35 +106,80 @@ final class BackupManager: NSObject, ObservableObject, PHPhotoLibraryChangeObser
         }
 
         let watermark = AutoBackupStore.watermark ?? Date()
-        let options = PHFetchOptions()
-        options.predicate = NSPredicate(
-            format: "creationDate > %@ AND (mediaType == %d OR mediaType == %d)",
-            watermark as NSDate,
-            PHAssetMediaType.image.rawValue,
-            PHAssetMediaType.video.rawValue)
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-        options.fetchLimit = Self.batchLimit
-        let assets = PHAsset.fetchAssets(with: options)
+        var queuedAssetIDs = Set(
+            UploadEngine.shared.items.compactMap(\.sourceAssetID))
 
         var enqueued = 0
         var stoppedOnFailure = false
-        var ordered: [PHAsset] = []
-        assets.enumerateObjects { asset, _, _ in ordered.append(asset) }
+        var hitBatchLimit = false
+        var lastConsideredDate: Date?
 
-        for asset in ordered {
+        // Retry assets that were queued earlier but are no longer in
+        // the upload queue and were never verified. The watermark
+        // alone cannot see them once it has moved forward.
+        let pendingIDs = BackupAssetStore.pendingIDs()
+        var retryAssets: [PHAsset] = []
+        if !pendingIDs.isEmpty {
+            let pendingRetry = PHAsset.fetchAssets(
+                withLocalIdentifiers: pendingIDs, options: nil)
+            pendingRetry.enumerateObjects { asset, _, _ in retryAssets.append(asset) }
+        }
+        for asset in retryAssets {
+            if enqueued >= Self.batchLimit {
+                hitBatchLimit = true
+                break
+            }
+            guard shouldEnqueue(asset.localIdentifier, queued: queuedAssetIDs)
+            else { continue }
             do {
-                var items = try await export(asset: asset)
-                for index in items.indices { items[index].isAutoBackup = true }
-                UploadEngine.shared.enqueue(items)
-                enqueued += items.count
-                if let created = asset.creationDate {
-                    AutoBackupStore.watermark = created
-                }
+                try await enqueueBackup(asset: asset)
+                queuedAssetIDs.insert(asset.localIdentifier)
+                enqueued += 1
             } catch {
-                // Stop at the first failure so the watermark never jumps
-                // over an asset that was not enqueued; next scan retries it.
                 stoppedOnFailure = true
                 break
+            }
+        }
+
+        if !stoppedOnFailure && !hitBatchLimit {
+            let options = PHFetchOptions()
+            options.predicate = NSPredicate(
+                format: "creationDate > %@ AND (mediaType == %d OR mediaType == %d)",
+                watermark as NSDate,
+                PHAssetMediaType.image.rawValue,
+                PHAssetMediaType.video.rawValue)
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+            let assets = PHAsset.fetchAssets(with: options)
+            var ordered: [PHAsset] = []
+            assets.enumerateObjects { asset, _, _ in ordered.append(asset) }
+
+            for asset in ordered {
+                lastConsideredDate = asset.creationDate ?? lastConsideredDate
+                guard shouldEnqueue(asset.localIdentifier, queued: queuedAssetIDs)
+                else { continue }
+                if enqueued >= Self.batchLimit {
+                    hitBatchLimit = true
+                    break
+                }
+                do {
+                    try await enqueueBackup(asset: asset)
+                    queuedAssetIDs.insert(asset.localIdentifier)
+                    enqueued += 1
+                } catch {
+                    // Stop at the first failure so a later scan retries
+                    // this asset; the watermark stays put until the
+                    // batch is fully considered.
+                    stoppedOnFailure = true
+                    break
+                }
+            }
+
+            // Advance the watermark only after every asset in this
+            // window has been considered, and never merely because an
+            // item was queued. Per-asset pending/completed state is
+            // what decides retries.
+            if !stoppedOnFailure && !hitBatchLimit, let lastConsideredDate {
+                AutoBackupStore.watermark = lastConsideredDate
             }
         }
 
@@ -145,6 +190,24 @@ final class BackupManager: NSObject, ObservableObject, PHPhotoLibraryChangeObser
         } else {
             statusText = "لا جديد"
         }
+    }
+
+    private func shouldEnqueue(_ assetID: String, queued: Set<String>) -> Bool {
+        BackupAssetStore.shouldEnqueue(
+            assetID: assetID,
+            completed: BackupAssetStore.isCompleted(assetID) ? [assetID] : [],
+            pending: BackupAssetStore.isPending(assetID) ? [assetID] : [],
+            queuedAssetIDs: queued)
+    }
+
+    private func enqueueBackup(asset: PHAsset) async throws {
+        var items = try await export(asset: asset)
+        for index in items.indices {
+            items[index].isAutoBackup = true
+            items[index].sourceAssetID = asset.localIdentifier
+        }
+        BackupAssetStore.markPending(asset.localIdentifier)
+        UploadEngine.shared.enqueue(items)
     }
 
     /// Export an asset's primary resource (edited version when present)
