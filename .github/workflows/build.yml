@@ -55,7 +55,7 @@ jobs:
           SCHEME="$(xcodebuild -list -json -project "$PROJECT" | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d.get("project",{}).get("schemes",[]); print(s[0] if s else "")')"
           echo "Project=$PROJECT Scheme=$SCHEME"
           mkdir -p build
-          xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -archivePath build/RafiDrive.xcarchive -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" | tee build/xcodebuild.log
+          xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -archivePath build/RafiDrive.xcarchive -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGNING_IDENTITY="" DEVELOPMENT_TEAM="" | tee build/xcodebuild.log
       - name: Package IPA
         run: |
           set -euo pipefail
@@ -79,3 +79,14 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$GITHUB_REF_NAME" build/RafiDrive-unsigned.ipa --verify-tag --title "RafiDrive $GITHUB_REF_NAME" --notes "Unsigned IPA. Sign before installing." || gh release upload "$GITHUB_REF_NAME" build/RafiDrive-unsigned.ipa --clobber
+      - name: Publish Latest Release (main)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest build/RafiDrive-unsigned.ipa --clobber
+          else
+            gh release create latest build/RafiDrive-unsigned.ipa --target main --title "RafiDrive Latest" --notes "Unsigned IPA built from main. Sign before installing."
+          fi
