@@ -46,6 +46,16 @@ struct UploadItem: Identifiable, Codable, Equatable {
     var isAutoBackup: Bool?
     var errorMessage: String?
     var createdAt: Date = Date()
+    /// PhotoKit local identifier for auto-backup items. Optional so
+    /// queues written before per-asset tracking still decode.
+    var sourceAssetID: String? = nil
+    /// True after the server accepted the bytes (`complete` / one-shot
+    /// 2xx) but before verification confirms the file is stored.
+    /// Optional so old persisted queues still decode.
+    var awaitingVerification: Bool? = nil
+    /// Server job id returned by complete / one-shot, kept so a
+    /// relaunch can resume verification without re-uploading.
+    var serverJobID: String? = nil
 
     var isChunked: Bool { size > SharedConstants.oneShotLimit }
 

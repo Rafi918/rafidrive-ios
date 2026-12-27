@@ -8,33 +8,67 @@ enum QueueStore {
         SharedConstants.storageBaseURL.appendingPathComponent("queue.json")
     }
 
+    /// IDs this process has already loaded or written. Used during
+    /// read-merge-write so a deletion is not resurrected, while items
+    /// the other process added (never seen here) are kept.
+    private static let stateLock = NSLock()
+    private static var knownIDs: Set<UUID> = []
+
     static func load() -> [UploadItem] {
-        guard let url = fileURL,
-              let data = try? Data(contentsOf: url) else { return [] }
-        if let items = try? JSONDecoder().decode([UploadItem].self,
-                                                  from: data) {
-            return items
+        guard let url = fileURL else { return [] }
+        var items: [UploadItem] = []
+        var coordinationError: NSError?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [],
+                                       error: &coordinationError) { coordinatedURL in
+            items = decodeQueue(at: coordinatedURL)
         }
-        // Corrupt / schema-incompatible queue: preserve it for manual
-        // recovery instead of returning [] and letting the next save
-        // silently overwrite every queued upload.
-        if !data.isEmpty {
-            let stamp = Int(Date().timeIntervalSince1970)
-            let backup = url.deletingLastPathComponent()
-                .appendingPathComponent("queue-corrupt-\(stamp).json")
-            try? FileManager.default.moveItem(at: url, to: backup)
+        if coordinationError != nil {
+            items = decodeQueue(at: url)
         }
-        return []
+        remember(ids: items.map(\.id), replacing: false)
+        return items
     }
 
-    static func save(_ items: [UploadItem]) {
-        guard let url = fileURL,
-              let data = try? JSONEncoder().encode(items) else { return }
+    /// Persist `items` with an atomic read-merge-write inside the
+    /// existing file-coordination block. The in-memory list wins for
+    /// IDs this process owns; items the other process appended since
+    /// our last load/save are kept instead of being overwritten.
+    @discardableResult
+    static func save(_ items: [UploadItem]) -> [UploadItem] {
+        guard let url = fileURL else { return items }
+        var merged = items
         var coordinationError: NSError?
         NSFileCoordinator().coordinate(writingItemAt: url, options: .forReplacing,
                                        error: &coordinationError) { coordinatedURL in
+            let disk = decodeQueue(at: coordinatedURL)
+            stateLock.lock()
+            let known = knownIDs
+            stateLock.unlock()
+            merged = merge(disk: disk, incoming: items, knownIDs: known)
+            guard let data = try? JSONEncoder().encode(merged) else { return }
             try? data.write(to: coordinatedURL, options: .atomic)
         }
+        remember(ids: merged.map(\.id), replacing: true)
+        return merged
+    }
+
+    /// Merge rule used by `save`. Kept internal so unit tests can
+    /// lock the cross-process cases without touching the App Group.
+    ///
+    /// - Incoming items replace disk items with the same id.
+    /// - Disk items this writer has never seen are kept (the other
+    ///   process added them).
+    /// - Disk items this writer previously knew but omitted are
+    ///   treated as deletions and dropped.
+    static func merge(disk: [UploadItem], incoming: [UploadItem],
+                      knownIDs: Set<UUID>) -> [UploadItem] {
+        let incomingIDs = Set(incoming.map(\.id))
+        var merged = incoming
+        for item in disk where !incomingIDs.contains(item.id)
+            && !knownIDs.contains(item.id) {
+            merged.append(item)
+        }
+        return merged
     }
 
     /// Copy a file into the shared Inbox (streaming copy, safe for large
@@ -77,6 +111,33 @@ enum QueueStore {
         var errorDescription: String? {
             "تعذّر الوصول لمجلد التخزين داخل التطبيق."
         }
+    }
+
+    private static func decodeQueue(at url: URL) -> [UploadItem] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        if let items = try? JSONDecoder().decode([UploadItem].self, from: data) {
+            return items
+        }
+        // Corrupt / schema-incompatible queue: preserve it for manual
+        // recovery instead of returning [] and letting the next save
+        // silently overwrite every queued upload.
+        if !data.isEmpty {
+            let stamp = Int(Date().timeIntervalSince1970)
+            let backup = url.deletingLastPathComponent()
+                .appendingPathComponent("queue-corrupt-\(stamp).json")
+            try? FileManager.default.moveItem(at: url, to: backup)
+        }
+        return []
+    }
+
+    private static func remember(ids: [UUID], replacing: Bool) {
+        stateLock.lock()
+        if replacing {
+            knownIDs = Set(ids)
+        } else {
+            knownIDs.formUnion(ids)
+        }
+        stateLock.unlock()
     }
 }
 

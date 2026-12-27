@@ -185,10 +185,24 @@ enum APIClient {
         return (decoded.receivedRanges, decoded.size)
     }
 
-    static func complete(base: String, token: String, uploadID: String) async throws {
+    private struct CompleteResponse: Decodable {
+        let jobID: String?
+        enum CodingKeys: String, CodingKey { case jobID = "job_id" }
+    }
+
+    /// Accepts the assembled upload and returns the server job id.
+    /// A 2xx here only means the job was queued — verification is a
+    /// later step (`/api/app/exists` / files list `verified`).
+    static func complete(base: String, token: String, uploadID: String) async throws -> String? {
         let body = try JSONEncoder().encode(CompleteRequest(uploadID: uploadID))
-        _ = try await postJSON(base: base, path: "/api/app/upload/complete",
-                               token: token, body: body)
+        let data = try await postJSON(base: base, path: "/api/app/upload/complete",
+                                      token: token, body: body)
+        return (try? JSONDecoder().decode(CompleteResponse.self, from: data))?.jobID
+    }
+
+    static func jobID(fromOneShotBody data: Data?) -> String? {
+        guard let data else { return nil }
+        return (try? JSONDecoder().decode(CompleteResponse.self, from: data))?.jobID
     }
 
     /// Optional server-side dedup probe. Not part of the required contract:
