@@ -16,6 +16,7 @@ final class ControlSpeech: ObservableObject {
     private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
+    private var autoStop: DispatchWorkItem?
 
     func requestPermissions() async -> Bool {
         let speechOK = await withCheckedContinuation { continuation in
@@ -55,11 +56,16 @@ final class ControlSpeech: ObservableObject {
             return
         }
 
+        // On-device ONLY: his spoken commands are private and must
+        // never be streamed to a speech server. If ar-SA on-device
+        // is unavailable, typed input is the fallback.
+        guard recognizer.supportsOnDeviceRecognition else {
+            errorText = "التعرّف على الجهاز غير متاح — اكتب الأمر"
+            return
+        }
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
+        request.requiresOnDeviceRecognition = true
         self.request = request
 
         let input = audioEngine.inputNode
@@ -78,11 +84,19 @@ final class ControlSpeech: ObservableObject {
             return
         }
         isListening = true
+        autoStop?.cancel()
+        let stopItem = DispatchWorkItem { [weak self] in
+            Task { @MainActor in self?.teardown() }
+        }
+        autoStop = stopItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90,
+                                      execute: stopItem)
         task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor in
                 guard let self else { return }
                 if let result {
-                    self.transcript = result.bestTranscription.formattedString
+                    self.transcript = String(
+                        result.bestTranscription.formattedString.prefix(2000))
                 }
                 if error != nil || result?.isFinal == true {
                     self.isListening = false
@@ -105,6 +119,8 @@ final class ControlSpeech: ObservableObject {
     }
 
     private func teardown() {
+        autoStop?.cancel()
+        autoStop = nil
         if audioEngine.isRunning { audioEngine.stop() }
         audioEngine.inputNode.removeTap(onBus: 0)
         request?.endAudio()

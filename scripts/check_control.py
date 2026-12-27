@@ -55,6 +55,22 @@ check("intents present",
       all(name in all_swift for name in
           ["StartControlIntent", "WarmupControlIntent",
            "SendControlCommandIntent"]))
+check("control keychain service separate from upload",
+      "me.devrafi.rafidrive.control" in models
+      and "SharedConstants.keychainService" not in models)
+check("endpoint validator (https or private http only)",
+      "ControlEndpointValidator" in models
+      and "isPrivateHost" in models)
+check("history in keychain not userdefaults",
+      "readHistoryData" in models)
+check("api client refuses redirects + ephemeral",
+      "willPerformHTTPRedirection" in all_swift
+      and "URLSessionConfiguration.ephemeral" in all_swift)
+check("speech on-device only",
+      "requiresOnDeviceRecognition = true" in all_swift
+      and "supportsOnDeviceRecognition else" in all_swift)
+check("groq image data-uri only",
+      'hasPrefix("data:image/")' in all_swift)
 check("control tab wired",
       "ControlView()" in read(APP / "RafiDriveUploaderApp.swift"))
 

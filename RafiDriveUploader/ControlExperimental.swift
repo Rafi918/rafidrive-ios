@@ -133,9 +133,33 @@ enum GroqRouter: Sendable {
         tools: [[String: Any]]? = nil
     ) throws -> URLRequest {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else {
+        // Header-injection / malformed-key guard; model is an
+        // identifier, never free text; sampling params are clamped.
+        guard !trimmedKey.isEmpty, trimmedKey.count <= 512,
+              trimmedKey.rangeOfCharacter(
+                from: .whitespacesAndNewlines) == nil,
+              trimmedKey.rangeOfCharacter(
+                from: .controlCharacters) == nil else {
             throw RouterError.missingAPIKey
         }
+        guard model.count <= 128,
+              model.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              userText.count <= 8000, systemPrompt.count <= 8000 else {
+            throw RouterError.invalidPayload
+        }
+        if let imageDataURI, !imageDataURI.isEmpty {
+            // Data URIs only: a remote URL would make the provider
+            // fetch it, and a private screenshot must never be
+            // pointed at an arbitrary host.
+            guard imageDataURI.hasPrefix("data:image/"),
+                  imageDataURI.contains(";base64,"),
+                  imageDataURI.count <= 2_000_000 else {
+                throw RouterError.invalidPayload
+            }
+        }
+        let clampedTemperature = temperature.isFinite
+            ? min(max(temperature, 0), 2) : 0.7
+        let clampedMaxTokens = min(max(maxTokens, 1), 8192)
 
         let userMessage: [String: Any]
         if let imageDataURI, !imageDataURI.isEmpty {
@@ -156,8 +180,8 @@ enum GroqRouter: Sendable {
         var body: [String: Any] = [
             "model": model,
             "stream": true,
-            "temperature": temperature,
-            "max_tokens": maxTokens,
+            "temperature": clampedTemperature,
+            "max_tokens": clampedMaxTokens,
             "messages": [
                 ["role": "system", "content": systemPrompt],
                 userMessage
@@ -248,14 +272,18 @@ enum ControlPairing {
     /// seen within the timeout. Needs Local Network permission.
     static func browsePairingServices(timeout: TimeInterval = 5) async -> [String] {
         guard ControlFeatureFlag.isEnabled else { return [] }
+        let timeout = min(max(timeout, 0.5), 30)
         let browser = NWBrowser(
             for: .bonjour(type: "_remotepairing._tcp", domain: nil),
             using: .tcp)
         return await withCheckedContinuation { continuation in
+            let lock = NSLock()
             var finished = false
             let finish: ([String]) -> Void = { names in
-                guard !finished else { return }
+                lock.lock()
+                guard !finished else { lock.unlock(); return }
                 finished = true
+                lock.unlock()
                 browser.cancel()
                 continuation.resume(returning: names)
             }
@@ -350,16 +378,21 @@ enum ControlExperimental {
         host: String = "10.7.0.1", port: UInt16 = 49152,
         timeout: TimeInterval = 3) async -> Bool {
         guard ControlFeatureFlag.isEnabled,
+              ControlEndpointValidator.isPrivateHost(host),
               let nwPort = NWEndpoint.Port(rawValue: port) else {
             return false
         }
+        let timeout = min(max(timeout, 0.5), 10)
         let connection = NWConnection(
             host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
         return await withCheckedContinuation { continuation in
+            let lock = NSLock()
             var finished = false
             let finish: (Bool) -> Void = { value in
-                guard !finished else { return }
+                lock.lock()
+                guard !finished else { lock.unlock(); return }
                 finished = true
+                lock.unlock()
                 connection.cancel()
                 continuation.resume(returning: value)
             }

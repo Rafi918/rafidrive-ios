@@ -15,6 +15,7 @@ struct ControlAPIClient {
     enum APIError: LocalizedError {
         case notConfigured
         case badURL
+        case commandTooLong
         case http(Int, String)
         case transport(String)
 
@@ -24,6 +25,8 @@ struct ControlAPIClient {
                 return "افتح إعدادات التحكم وأدخل الرابط والتوكن أولاً"
             case .badURL:
                 return "رابط التحكم غير صالح"
+            case .commandTooLong:
+                return "الأمر طويل جداً"
             case .http(let code, let body):
                 return body.isEmpty ? "رد الخادم \(code)" : body
             case .transport(let message):
@@ -33,9 +36,33 @@ struct ControlAPIClient {
     }
 
     struct Response: Decodable {
+        let ok: Bool?
+        let error: String?
         let status: String?
         let message: String?
+        let result: ResultPayload?
         let confirmation: ConfirmationPayload?
+
+        struct ResultPayload: Decodable {
+            let ok: Bool?
+            let status: String?
+            let answer: String?
+            let error: String?
+        }
+
+        /// Server said the command itself failed (scoped API shape
+        /// {ok,result:{ok,status}}): never report that as success.
+        var failureLine: String? {
+            if ok == false { return error ?? "تعذّر التنفيذ" }
+            if result?.ok == false {
+                return result?.error ?? result?.status ?? "تعذّر التنفيذ"
+            }
+            return nil
+        }
+
+        var displayLine: String {
+            message ?? result?.answer ?? result?.status ?? status ?? "تم"
+        }
 
         struct ConfirmationPayload: Decodable {
             let id: String
@@ -57,8 +84,31 @@ struct ControlAPIClient {
 
     private let session: URLSession
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = ControlAPIClient.makeSession()) {
         self.session = session
+    }
+
+    /// Ephemeral (no cookies/cache on disk) and redirects refused:
+    /// the Authorization header must never follow a 307 to another
+    /// host chosen by a compromised/misconfigured endpoint.
+    private static func makeSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config,
+                          delegate: NoRedirectDelegate(),
+                          delegateQueue: nil)
+    }
+
+    private final class NoRedirectDelegate: NSObject,
+        URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
     }
 
     func warmup(sessionID: String, source: String) async throws -> Response {
@@ -69,7 +119,8 @@ struct ControlAPIClient {
 
     func command(sessionID: String, source: String,
                  text: String) async throws -> Response {
-        try await post(path: "control/command",
+        guard text.count <= 2000 else { throw APIError.commandTooLong }
+        return try await post(path: "control/command",
                        body: ["session_id": sessionID, "source": source,
                               "text": text, "explicit": true],
                        timeout: 120)
@@ -90,7 +141,9 @@ struct ControlAPIClient {
                       timeout: TimeInterval) async throws -> Response {
         guard ControlKeychain.isConfigured,
               let base = ControlKeychain.baseURL,
-              let token = ControlKeychain.token else {
+              ControlEndpointValidator.isValidBaseURL(base),
+              let token = ControlKeychain.token,
+              ControlEndpointValidator.isValidToken(token) else {
             throw APIError.notConfigured
         }
         let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
@@ -105,17 +158,31 @@ struct ControlAPIClient {
         do {
             let (data, response) = try await session.data(for: request)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if !(200..<300).contains(code) {
-                let text = String(data: data, encoding: .utf8) ?? ""
-                throw APIError.http(code, String(text.prefix(200)))
+            guard data.count <= 262_144 else {
+                throw APIError.transport("رد الخادم كبير جداً")
             }
-            if data.isEmpty { return Response(status: "ok", message: nil,
-                                              confirmation: nil) }
-            return try JSONDecoder().decode(Response.self, from: data)
+            if !(200..<300).contains(code) {
+                // Only the server's structured error field is shown;
+                // raw bodies are never echoed into the UI.
+                struct ErrorBody: Decodable { let error: String? }
+                let parsed = try? JSONDecoder().decode(
+                    ErrorBody.self, from: data)
+                throw APIError.http(code, parsed?.error ?? "")
+            }
+            if data.isEmpty {
+                return Response(ok: true, error: nil, status: "ok",
+                                message: nil, result: nil,
+                                confirmation: nil)
+            }
+            let decoded = try JSONDecoder().decode(Response.self, from: data)
+            if let failure = decoded.failureLine {
+                throw APIError.http(code, failure)
+            }
+            return decoded
         } catch let error as APIError {
             throw error
         } catch {
-            throw APIError.transport(error.localizedDescription)
+            throw APIError.transport("تعذّر الاتصال بخادم التحكم")
         }
     }
 }

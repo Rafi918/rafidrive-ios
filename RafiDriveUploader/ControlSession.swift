@@ -123,7 +123,7 @@ final class ControlSession: ObservableObject {
                                    .matchesExplicitCommand(command))
             return
         }
-        let message = response.message ?? "تم"
+        let message = response.displayLine
         record(command: command, outcome: message, succeeded: true)
         state = .done(message)
     }

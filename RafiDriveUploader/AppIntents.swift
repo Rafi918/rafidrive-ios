@@ -151,6 +151,6 @@ struct SendControlCommandIntent: AppIntent {
                 return .result(dialog: "توقف: إجراء لم تطلبه")
             }
         }
-        return .result(dialog: "\(response.message ?? "تم")")
+        return .result(dialog: "\(response.displayLine)")
     }
 }

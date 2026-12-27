@@ -235,6 +235,7 @@ struct ControlSettingsView: View {
         UserDefaults.standard.string(forKey: "control.groqModel") ?? ""
     @State private var experimental = ControlFeatureFlag.isEnabled
     @State private var routeStatus = ""
+    @State private var saveError = ""
 
     private var hasToken: Bool { !(ControlKeychain.token ?? "").isEmpty }
     private var hasGroqKey: Bool { !(ControlKeychain.groqKey ?? "").isEmpty }
@@ -282,7 +283,11 @@ struct ControlSettingsView: View {
                         }
                     }
                 } footer: {
-                    Text("التجريبي مطفأ افتراضياً. تشغيله لا يغيّر التوقيع ولا يستهلك خانة؛ أي خطوة توقيع لاحقة تُعرض عليك قبلها.")
+                    if saveError.isEmpty {
+                        Text("التجريبي مطفأ افتراضياً. تشغيله لا يغيّر التوقيع ولا يستهلك خانة؛ أي خطوة توقيع لاحقة تُعرض عليك قبلها.")
+                    } else {
+                        Text(saveError).foregroundStyle(.red)
+                    }
                 }
             }
             .scrollContentBackground(.hidden)
@@ -305,8 +310,20 @@ struct ControlSettingsView: View {
     private func save() {
         var base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while base.hasSuffix("/") { base.removeLast() }
-        ControlKeychain.baseURL = base.isEmpty ? nil : base
+        // http only to private addresses; https anywhere. A public
+        // http URL would send the scoped token in cleartext.
+        if !base.isEmpty && !ControlEndpointValidator.isValidBaseURL(base) {
+            saveError = "الرابط غير صالح: https، أو http لعنوان خاص فقط"
+            return
+        }
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanToken.isEmpty &&
+            !ControlEndpointValidator.isValidToken(cleanToken) {
+            saveError = "التوكن غير صالح"
+            return
+        }
+        saveError = ""
+        ControlKeychain.baseURL = base.isEmpty ? nil : base
         if !cleanToken.isEmpty { ControlKeychain.token = cleanToken }
         let cleanGroq = groqKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanGroq.isEmpty { ControlKeychain.groqKey = cleanGroq }
