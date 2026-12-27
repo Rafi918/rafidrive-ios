@@ -92,3 +92,5 @@ inspected line by line before adoption.
   documented in `ControlAPIClient.swift` and tolerant of extra fields.
 - Arabic dictation quality (ar-SA vs Iraqi dialect) untested on device.
 - Pairing handshake, screen capture, Groq latency: scaffolding only.
+
+<!-- build trigger 2026-12-27: run 29 cancelled in queue, no runner assigned -->
