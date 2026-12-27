@@ -9,6 +9,8 @@ struct RafiDriveUploaderApp: App {
     @StateObject private var engine = UploadEngine.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var locked = AutoBackupStore.biometricLock
+    @StateObject private var control = ControlSession.shared
+    @State private var selectedTab = 0
 
     var body: some Scene {
         WindowGroup {
@@ -16,26 +18,30 @@ struct RafiDriveUploaderApp: App {
                 if locked {
                     LockView { locked = false }
                 } else {
-                    TabView {
-                        ContentView()
+                    TabView(selection: $selectedTab) {
+                        ContentView().tag(0)
                             .tabItem {
                                 Label("الرفع", systemImage: "arrow.up.circle.fill")
                             }
-                        DownloadView()
+                        DownloadView().tag(1)
                             .tabItem {
                                 Label("تنزيل", systemImage: "arrow.down.circle.fill")
                             }
-                        GalleryView()
+                        GalleryView().tag(2)
                             .tabItem {
                                 Label("المعرض", systemImage: "photo.on.rectangle.angled")
                             }
-                        MapView()
+                        MapView().tag(3)
                             .tabItem {
                                 Label("الخريطة", systemImage: "map.fill")
                             }
-                        TrashView()
+                        TrashView().tag(4)
                             .tabItem {
                                 Label("المهملات", systemImage: "trash.fill")
+                            }
+                        ControlView().tag(5)
+                            .tabItem {
+                                Label("تحكم", systemImage: "mic.fill")
                             }
                     }
                 }
@@ -45,6 +51,16 @@ struct RafiDriveUploaderApp: App {
                 .environment(\.layoutDirection, .rightToLeft)
                 .environment(\.locale, Locale(identifier: "ar"))
                 .tint(Color.rafiViolet)
+                .onOpenURL { url in
+                    if url.scheme == "rafidrive", url.host == "control" {
+                        Task { @MainActor in
+                            ControlSession.shared.requestStart(source: "url")
+                        }
+                    }
+                }
+                .onChange(of: control.startRequested) { _, requested in
+                    if requested { selectedTab = 5 }
+                }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         engine.resumeQueue()

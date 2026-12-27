@@ -49,7 +49,20 @@
 	<key>NSContactsUsageDescription</key>
 	<string>لنسخ جهات اتصالك لخزنتك المشفرة عند طلبك</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>لتعليق صوتي على صورك داخل RafiDrive</string>
+	<string>لأوامر التحكم الصوتية ولتعليق صوتي على صورك داخل RafiDrive</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>لتحويل أوامرك الصوتية إلى نص داخل RafiDrive</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>me.devrafi.rafidrive</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>rafidrive</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>لنسخ الصور والفيديوهات الجديدة لخادم RafiDrive تلقائياً</string>
 	<key>NSSupportsLiveActivities</key>

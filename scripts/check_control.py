@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Static checks for the «تحكم» merge. No Swift toolchain on Linux,
+so this guards the invariants that must never regress silently:
+flag default off, probe-before-NetworkExtension ordering, no
+10.7.0.2 exclusion, no hardcoded keys, no confirmation-sheet UI,
+entitlements/project/bitrise untouched, plist valid."""
+import hashlib
+import pathlib
+import plistlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+APP = ROOT / "RafiDriveUploader"
+failures = []
+
+
+def check(name, ok):
+    print(("PASS " if ok else "FAIL ") + name)
+    if not ok:
+        failures.append(name)
+
+
+def read(path):
+    return path.read_text(encoding="utf-8")
+
+
+control_files = sorted(APP.glob("Control*.swift")) + [APP / "AppIntents.swift"]
+all_swift = "\n".join(read(p) for p in control_files)
+
+# Feature flag defaults off (UserDefaults bool, no register(defaults: true))
+models = read(APP / "ControlModels.swift")
+check("flag default off",
+      "control.experimentalEnabled" in models
+      and "register(defaults" not in models)
+
+# Probe runs before loadAllFromPreferences in ControlExperimental
+exp = read(APP / "ControlExperimental.swift")
+check("probe before loadAllFromPreferences",
+      0 < exp.index("hasSharedVPNRoute()")
+      < exp.index("loadAllFromPreferences"))
+check("10.7.0.2 not excluded",
+      not re.search(r'!=\s*"10\.7\.0\.2"|excluding.*10\.7\.0\.2', exp))
+check("groq endpoint + keychain key",
+      "https://api.groq.com/openai/v1/chat/completions" in exp
+      and "ControlKeychain.groqKey" in exp)
+check("no hardcoded api keys",
+      not re.search(r"gsk_[A-Za-z0-9]|sk-[A-Za-z0-9]{16,}", all_swift))
+check("no confirmation sheet UI",
+      "confirmationDialog" not in all_swift
+      and "pendingConfirmation" not in all_swift)
+check("unexpected action plain status line",
+      "توقف: إجراء لم تطلبه" in all_swift)
+check("intents present",
+      all(name in all_swift for name in
+          ["StartControlIntent", "WarmupControlIntent",
+           "SendControlCommandIntent"]))
+check("control tab wired",
+      "ControlView()" in read(APP / "RafiDriveUploaderApp.swift"))
+
+# Signing surface untouched (hashes recorded 2026-12-27 pre-merge)
+expected = {
+    "RafiDriveUploader/RafiDriveUploader.entitlements":
+        "f7e95c3c999be89ec9edae5bbbf9364a",
+    "project.yml": "414431563f78b38df69ec19379b5cd3d",
+    "bitrise.yml": "4f14d164232a98ab4c0268afa24af254",
+}
+for rel, digest in expected.items():
+    actual = hashlib.md5((ROOT / rel).read_bytes()).hexdigest()
+    check(f"unchanged {rel}", actual == digest)
+
+plist = plistlib.loads((APP / "Info.plist").read_bytes())
+check("plist speech usage", "NSSpeechRecognitionUsageDescription" in plist)
+check("plist background modes unchanged",
+      plist.get("UIBackgroundModes") == ["fetch", "processing"])
+check("plist url scheme",
+      plist["CFBundleURLTypes"][0]["CFBundleURLSchemes"] == ["rafidrive"])
+
+# Balanced braces per file (cheap syntax smoke check)
+for path in control_files:
+    text = read(path)
+    check(f"balanced braces {path.name}",
+          text.count("{") == text.count("}"))
+
+print(f"\n{len(failures)} failure(s)")
+sys.exit(1 if failures else 0)

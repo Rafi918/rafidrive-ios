@@ -71,5 +71,86 @@ struct RafiDriveShortcuts: AppShortcutsProvider {
             phrases: ["افتح \(.applicationName)"],
             shortTitle: "قائمة الرفع",
             systemImageName: "list.bullet")
+        AppShortcut(
+            intent: StartControlIntent(),
+            phrases: [
+                "بدء التحكم في \(.applicationName)",
+                "تحكم في \(.applicationName)",
+            ],
+            shortTitle: "بدء التحكم",
+            systemImageName: "mic.fill")
+    }
+}
+
+
+/// Start a control session. This is the action AssistiveTouch
+/// long-press and the Siri phrase run: warmup fires immediately so
+/// reconnect overlaps his speech, then the «تحكم» tab is in front.
+struct StartControlIntent: AppIntent {
+    static var title: LocalizedStringResource = "بدء التحكم"
+    static var description = IntentDescription("يفتح RafiDrive على تبويب التحكم ويجهّز الجلسة.")
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes { .foreground }
+    static var openAppWhenRun: Bool = true
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        ControlSession.shared.requestStart(source: "shortcut")
+        return .result()
+    }
+}
+
+/// Warmup only, in the background — for a Shortcut that then
+/// dictates and posts the command itself.
+struct WarmupControlIntent: AppIntent {
+    static var title: LocalizedStringResource = "تجهيز التحكم"
+    static var description = IntentDescription("يجهّز جلسة التحكم بالخلفية.")
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes { .background }
+    static var openAppWhenRun: Bool = false
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard ControlKeychain.isConfigured else {
+            return .result(dialog: "افتح RafiDrive وأدخل رابط التحكم والتوكن أولاً")
+        }
+        let client = ControlAPIClient()
+        _ = try await client.warmup(sessionID: UUID().uuidString,
+                                    source: "shortcut")
+        return .result(dialog: "جاهز")
+    }
+}
+
+/// Send one dictated/typed command from Shortcuts or Siri. His
+/// explicit command runs directly; an action not in his command
+/// stops and is reported in one plain line.
+struct SendControlCommandIntent: AppIntent {
+    static var title: LocalizedStringResource = "تنفيذ أمر تحكم"
+    static var description = IntentDescription("يرسل أمراً صوتياً أو مكتوباً للتنفيذ.")
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes { .background }
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "الأمر")
+    var command: String
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard ControlKeychain.isConfigured else {
+            return .result(dialog: "افتح RafiDrive وأدخل رابط التحكم والتوكن أولاً")
+        }
+        let client = ControlAPIClient()
+        let sessionID = UUID().uuidString
+        _ = try? await client.warmup(sessionID: sessionID, source: "siri")
+        var response = try await client.command(
+            sessionID: sessionID, source: "siri", text: command)
+        if let confirmation = response.controlConfirmation {
+            let approved = confirmation.matchesExplicitCommand(command)
+            response = try await client.confirm(
+                sessionID: sessionID, confirmationID: confirmation.id,
+                approved: approved)
+            if !approved {
+                return .result(dialog: "توقف: إجراء لم تطلبه")
+            }
+        }
+        return .result(dialog: "\(response.message ?? "تم")")
     }
 }
