@@ -117,6 +117,10 @@ final class ShareModel: ObservableObject {
 
     func upload() {
         guard !items.isEmpty, !isStarting else { return }
+        guard SharedConstants.hasAppGroup else {
+            importError = "المشاركة تحتاج مجموعة التطبيقات. استخدم الملفات أو افتح RafiDrive للرفع."
+            return
+        }
         isStarting = true
         var toUpload = items
         for index in toUpload.indices { toUpload[index].folder = folder }
@@ -149,9 +153,11 @@ final class ShareModel: ObservableObject {
                 let states = engine.items.filter { ids.contains($0.id) }
                     .map(\.state)
                 let settled = states.allSatisfy {
-                    $0 == .uploading || $0 == .done || $0 == .failed
+                    $0 == .done || $0 == .failed
                         || $0 == .duplicate || $0 == .paused
-                }
+                } || engine.items.contains(where: {
+                    ids.contains($0.id) && $0.uploadID != nil
+                })
                 if settled && !states.isEmpty {
                     try? await Task.sleep(for: .seconds(2))
                     break

@@ -39,22 +39,22 @@ enum ControlMacroStore {
         if let data = try? JSONEncoder().encode(trimmed) {
             UserDefaults.standard.set(data, forKey: key)
         }
+        cached = trimmed
     }
 
+    private static var cached: [ControlMacro]?
+
     static func match(_ utterance: String) -> ControlMacro? {
-        let needle = ControlPhrase.stripFillers(ControlPhrase.normalize(utterance))
-        guard !needle.isEmpty else { return nil }
-        let items = load()
-        if let exact = items.first(where: { ControlPhrase.normalize($0.phrase) == needle }) {
-            return exact
+        let items = cached ?? load()
+        cached = items
+        let candidates = items.map { macro in
+            MacroMatcher.Candidate(
+                phrase: macro.phrase,
+                risky: macro.kind == .server && ControlRouting.isRisky(macro.payload),
+                parameterized: macro.payload.contains("{") || macro.phrase.contains("{"))
         }
-        // Fuzzy: short ASR slips still hit a saved macro, but only
-        // when the phrase is long enough that a 1–2 edit match is safe.
-        return items.first { macro in
-            let phrase = ControlPhrase.normalize(macro.phrase)
-            guard phrase.count >= 4, needle.count >= 4 else { return false }
-            let distance = ControlPhrase.levenshtein(phrase, needle)
-            return distance <= (phrase.count >= 10 ? 2 : 1)
-        }
+        guard let winner = MacroMatcher.match(utterance: utterance, candidates: candidates)
+        else { return nil }
+        return items.first { $0.phrase == winner.phrase }
     }
 }

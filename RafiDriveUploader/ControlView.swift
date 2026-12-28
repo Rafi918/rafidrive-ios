@@ -18,7 +18,10 @@ struct ControlView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         header
+                        profilePicker
                         statusPill
+                        countdownBanner
+                        richResultCard
                         transcriptCard
                         levelMeter
                         telemetryRow
@@ -51,6 +54,7 @@ struct ControlView: View {
             .onAppear {
                 if session.startRequested {
                     session.startRequested = false
+                    applyStartBehavior()
                 }
             }
             .onChange(of: speech.isListening) { _, listening in
@@ -60,6 +64,71 @@ struct ControlView: View {
                     session.warmup(source: "tab")
                 }
             }
+        }
+    }
+
+    private var profilePicker: some View {
+        Picker("الوضع", selection: Binding(
+            get: { session.profile },
+            set: { session.setProfile($0) }
+        )) {
+            ForEach(ControlProfile.allCases, id: \.self) { profile in
+                Text(profile.arabicLabel).tag(profile)
+            }
+        }
+        .pickerStyle(.segmented)
+    }
+
+    @ViewBuilder
+    private var countdownBanner: some View {
+        if let seconds = session.countdownSeconds {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("إرسال خلال \(seconds) ثوانٍ")
+                    .font(.headline)
+                if let preview = session.countdownPreview {
+                    Text(preview).font(.subheadline).foregroundStyle(.secondary)
+                }
+                Button("إلغاء", role: .destructive) {
+                    session.cancelCountdown()
+                    session.stop()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassCard(cornerRadius: 16)
+        }
+    }
+
+    @ViewBuilder
+    private var richResultCard: some View {
+        if session.lastConfidence != nil || session.lastScreenDigest != nil
+            || !session.suggestedFollowups.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                if let confidence = session.lastConfidence {
+                    Text("الثقة \(Int((confidence * 100).rounded()))٪")
+                        .font(.caption.weight(.semibold))
+                }
+                if let digest = session.lastScreenDigest, !digest.isEmpty {
+                    Text(digest)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                if !session.suggestedFollowups.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack {
+                            ForEach(session.suggestedFollowups, id: \.self) { chip in
+                                Button(chip) {
+                                    session.send(command: chip, source: "followup")
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .glassCard(cornerRadius: 16)
         }
     }
 
@@ -217,14 +286,27 @@ struct ControlView: View {
                 .onEnded { _ in
                     guard pressing else { return }
                     pressing = false
-                    let command = speech.stop()
-                    if !command.isEmpty {
-                        session.send(command: command, source: "tab")
+                    Task {
+                        let command = await speech.finishPushToTalk()
+                        if !command.isEmpty {
+                            session.send(command: command, source: "tab")
+                        }
                     }
                 }
         )
         .accessibilityLabel("اضغط مطوّلاً وتكلّم")
         .accessibilityAddTraits(.isButton)
+    }
+
+    private func applyStartBehavior() {
+        switch ControlPrefs.startControlBehavior {
+        case "ptt":
+            Task { await speech.start() }
+        case "continuous":
+            session.startContinuous(speech: speech)
+        default:
+            break
+        }
     }
 
     private var continuousButton: some View {
@@ -336,6 +418,7 @@ struct ControlSettingsView: View {
     @State private var wakeWord = ControlPrefs.wakeWord
     @State private var silenceTimeout = ControlPrefs.silenceTimeout
     @State private var voiceConfirm = ControlPrefs.voiceConfirmEnabled
+    @State private var startBehavior = ControlPrefs.startControlBehavior
     @State private var macros = ControlMacroStore.load()
     @State private var macroPhrase = ""
     @State private var macroPayload = ""
@@ -368,6 +451,19 @@ struct ControlSettingsView: View {
                         TextField("كلمة الإيقاظ", text: $wakeWord)
                     }
                     Toggle("تأكيد صوتي للأوامر الحساسة", isOn: $voiceConfirm)
+                    Picker("وضع التحكم", selection: Binding(
+                        get: { ControlPrefs.profile },
+                        set: { ControlSession.shared.setProfile($0) }
+                    )) {
+                        ForEach(ControlProfile.allCases, id: \.self) { profile in
+                            Text(profile.arabicLabel).tag(profile)
+                        }
+                    }
+                    Picker("عند بدء التحكم", selection: $startBehavior) {
+                        Text("فتح التبويب فقط").tag("open")
+                        Text("فتح والضغط للتكلم").tag("ptt")
+                        Text("فتح والاستماع المستمر").tag("continuous")
+                    }
                     VStack(alignment: .leading) {
                         Text("سكوت نهاية الجملة: \(String(format: "%.1f", silenceTimeout)) ث")
                             .font(.footnote)
@@ -467,7 +563,8 @@ struct ControlSettingsView: View {
             return
         }
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isPairingCode = ControlEndpointValidator.isValidPairingCode(cleanToken)
+        let pairingDigits = ControlEndpointValidator.normalizedPairingCode(cleanToken)
+        let isPairingCode = pairingDigits != nil
         if !cleanToken.isEmpty && !isPairingCode &&
             !ControlEndpointValidator.isValidToken(cleanToken) {
             saveError = "أدخل رمز الاقتران من ٦ أرقام"
@@ -485,9 +582,11 @@ struct ControlSettingsView: View {
                 defer { pairing = false }
                 do {
                     let exchanged = try await ControlAPIClient.pair(
-                        base: base, code: cleanToken)
-                    ControlKeychain.baseURL = base
-                    ControlKeychain.token = exchanged
+                        base: base, code: pairingDigits ?? cleanToken)
+                    guard ControlKeychain.saveCredentials(url: base, token: exchanged) else {
+                        saveError = "تعذّر حفظ الاقتران"
+                        return
+                    }
                     finishSave()
                 } catch {
                     saveError = ControlSession.friendly(error)
@@ -496,8 +595,13 @@ struct ControlSettingsView: View {
             return
         }
         saveError = ""
-        ControlKeychain.baseURL = base.isEmpty ? nil : base
-        if !cleanToken.isEmpty { ControlKeychain.token = cleanToken }
+        if !base.isEmpty {
+            let tokenToStore = cleanToken.isEmpty ? nil : cleanToken
+            guard ControlKeychain.saveCredentials(url: base, token: tokenToStore) else {
+                saveError = "تغيّر الرابط — أعد الاقتران أو أدخل الرمز"
+                return
+            }
+        }
         finishSave()
     }
 
@@ -508,6 +612,7 @@ struct ControlSettingsView: View {
         ControlPrefs.wakeWord = wakeWord
         ControlPrefs.silenceTimeout = silenceTimeout
         ControlPrefs.voiceConfirmEnabled = voiceConfirm
+        ControlPrefs.startControlBehavior = startBehavior
         ControlMacroStore.save(macros)
         let cleanGroq = groqKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanGroq.isEmpty { ControlKeychain.groqKey = cleanGroq }

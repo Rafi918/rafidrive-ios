@@ -20,9 +20,32 @@ enum SharedConstants {
     /// multiplexes streams on fewer connections anyway.
     static let maxParallelChunks = 6
 
-    /// LAN address of the Kali server. Tried first with a short timeout;
-    /// the tunnel URL from Keychain is the fallback.
+    /// Optional LAN address of the Kali server. Credentials are sent
+    /// here only after the owner explicitly trusts this endpoint.
     static let lanBaseURL = "http://192.168.0.110:8787"
+
+    static var lanTrustEnabled: Bool {
+        get { sharedDefaults?.bool(forKey: "drive.lanTrustEnabled") ?? false }
+        set { sharedDefaults?.set(newValue, forKey: "drive.lanTrustEnabled") }
+    }
+
+    static var trustedLANBaseURL: String {
+        get {
+            let stored = sharedDefaults?.string(forKey: "drive.lanBaseURL") ?? ""
+            return stored.isEmpty ? lanBaseURL : stored
+        }
+        set { sharedDefaults?.set(newValue, forKey: "drive.lanBaseURL") }
+    }
+
+    /// Distinct background-session IDs so a Share Extension process
+    /// cannot collide with the host app when the App Group is stripped.
+    static var uploadSessionID: String {
+        #if APP_EXTENSION
+        return backgroundSessionID + ".share"
+        #else
+        return backgroundSessionID
+        #endif
+    }
 
     static var groupContainerURL: URL? {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)

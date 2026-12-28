@@ -32,7 +32,12 @@ enum UploadedRegistry {
     private static let maxEntries = 20_000
 
     private static var fileURL: URL? {
-        SharedConstants.storageBaseURL.appendingPathComponent("uploaded-hashes.json")
+        let identity = KeychainStore.serverIdentity
+        let safe = identity.unicodeScalars.map { scalar -> Character in
+            CharacterSet.alphanumerics.contains(scalar) ? Character(scalar) : "-"
+        }
+        let name = "uploaded-hashes-\(String(safe).prefix(80)).json"
+        return SharedConstants.storageBaseURL.appendingPathComponent(name)
     }
 
     // In-memory cache validated by (mtime, size) of the file. Without
@@ -188,6 +193,22 @@ enum BackupAssetStore {
     struct State: Codable, Equatable {
         var pending: [String] = []
         var completed: [String] = []
+        var manifests: [String: BackupManifest] = [:]
+
+        init(pending: [String] = [], completed: [String] = [],
+             manifests: [String: BackupManifest] = [:]) {
+            self.pending = pending
+            self.completed = completed
+            self.manifests = manifests
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            pending = try container.decodeIfPresent([String].self, forKey: .pending) ?? []
+            completed = try container.decodeIfPresent([String].self, forKey: .completed) ?? []
+            manifests = try container.decodeIfPresent(
+                [String: BackupManifest].self, forKey: .manifests) ?? [:]
+        }
     }
 
     private static let lock = NSLock()
@@ -230,6 +251,48 @@ enum BackupAssetStore {
         saveLocked(state)
     }
 
+    static func recordExpected(assetID: String, resourceIDs: Set<String>) {
+        guard !assetID.isEmpty, !resourceIDs.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        var state = loadLocked()
+        var manifest = state.manifests[assetID]
+            ?? BackupManifest(assetID: assetID, expectedResources: [], verifiedResources: [])
+        manifest.expectedResources.formUnion(resourceIDs)
+        state.manifests[assetID] = manifest
+        saveLocked(state)
+    }
+
+    static func markVerified(assetID: String, resourceID: String) {
+        lock.lock(); defer { lock.unlock() }
+        var state = loadLocked()
+        var manifest = state.manifests[assetID]
+            ?? BackupManifest(assetID: assetID, expectedResources: [resourceID],
+                              verifiedResources: [])
+        manifest.markVerified(resourceID)
+        state.manifests[assetID] = manifest
+        saveLocked(state)
+    }
+
+    static func markResourcePending(assetID: String, resourceID: String) {
+        lock.lock(); defer { lock.unlock() }
+        var state = loadLocked()
+        guard var manifest = state.manifests[assetID] else { return }
+        manifest.markPending(resourceID)
+        state.manifests[assetID] = manifest
+        state.completed.removeAll { $0 == assetID }
+        if !state.pending.contains(assetID) { state.pending.append(assetID) }
+        saveLocked(state)
+    }
+
+    static func isManifestComplete(_ assetID: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let state = loadLocked()
+        if let manifest = state.manifests[assetID] {
+            return manifest.isComplete
+        }
+        return false
+    }
+
     /// Scan decision for one library asset. Pure so tests can cover
     /// retry-after-remove without PhotoKit.
     static func shouldEnqueue(assetID: String, completed: Set<String>,
@@ -242,7 +305,7 @@ enum BackupAssetStore {
     }
 
     private static func loadLocked() -> State {
-        if let cached { return cached }
+        // Always re-read so a sibling process cannot leave this cache stale.
         guard let url = fileURL,
               let data = try? Data(contentsOf: url),
               let state = try? JSONDecoder().decode(State.self, from: data)
@@ -266,20 +329,3 @@ enum BackupAssetStore {
     }
 }
 
-/// Client-side confirmation that the vault actually stored a file.
-/// `complete` only means the server accepted a job; `/api/app/exists`
-/// and the files list report `verified` after the vault hash-checks
-/// the stored bytes.
-enum UploadVerification {
-    static func isConfirmed(hash: String?, existsOnServer: Bool,
-                            files: [(name: String, folder: String, size: Int64, verified: Bool)],
-                            itemName: String, itemFolder: String, itemSize: Int64) -> Bool {
-        if hash != nil, existsOnServer { return true }
-        return files.contains { file in
-            file.verified
-                && file.size == itemSize
-                && file.name == itemName
-                && (itemFolder.isEmpty || file.folder == itemFolder)
-        }
-    }
-}

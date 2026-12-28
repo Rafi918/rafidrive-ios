@@ -83,36 +83,16 @@ enum APIClient {
         return value
     }
 
-    /// https anywhere; http only to a private/LAN host. The old
-    /// prefix check accepted `http://192.168.evil.com` and rejected
-    /// a legitimate `http://10.x` Kali.
+    /// https anywhere; http only to a private/LAN host.
     static func isAllowedServerURL(_ raw: String) -> Bool {
-        let trimmed = normalizedBase(raw)
-        guard !trimmed.isEmpty, trimmed.count <= 512,
-              let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              let host = url.host?.lowercased(), !host.isEmpty,
-              url.user == nil, url.password == nil else { return false }
-        if scheme == "https" { return true }
-        guard scheme == "http" else { return false }
-        return isPrivateHost(host)
+        EndpointValidator.isAllowedServerURL(
+            normalizedBase(raw),
+            allowLinkLocalHTTP: SharedConstants.lanTrustEnabled)
     }
 
     static func isPrivateHost(_ host: String) -> Bool {
-        if host == "localhost" || host.hasSuffix(".local") { return true }
-        if host.contains(":") {
-            return host == "::1" || host.hasPrefix("fe80:")
-                || host.hasPrefix("fc") || host.hasPrefix("fd")
-        }
-        let parts = host.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) })
-        else { return false }
-        switch (parts[0], parts[1]) {
-        case (127, _), (10, _), (192, 168), (169, 254): return true
-        case (172, 16...31): return true
-        case (100, 64...127): return true
-        default: return false
-        }
+        EndpointValidator.isPrivateHost(
+            host, allowLinkLocal: SharedConstants.lanTrustEnabled)
     }
 
     // Last resolved route, shared by engine + gallery + trash. Without
@@ -130,10 +110,9 @@ enum APIClient {
         resolveLock.unlock()
     }
 
-    /// Try the LAN address first (1s budget — LAN RTT is milliseconds,
-    /// 1s is already generous for a busy Kali); fall back to the tunnel
-    /// URL saved in Keychain. Both point at the same Kali server, so an
-    /// upload_id created on one route is valid on the other.
+    /// Default to the configured authenticated endpoint. The optional
+    /// LAN address is probed only after the owner explicitly trusts it.
+    /// Credentials are never sent to an untrusted discovery target.
     static func resolveBaseURL() async throws -> (base: String, kind: ConnectionKind) {
         guard let tunnel = KeychainStore.serverURL, !tunnel.isEmpty,
               let token = KeychainStore.appToken, !token.isEmpty else {
@@ -148,11 +127,18 @@ enum APIClient {
                 return (cached.base, cached.kind)
             }
         }
+        let configured = normalizedBase(tunnel)
         let resolved: (base: String, kind: ConnectionKind)
-        if await ping(base: SharedConstants.lanBaseURL, token: token, timeout: 1.0) {
-            resolved = (SharedConstants.lanBaseURL, .lan)
+        if SharedConstants.lanTrustEnabled {
+            let lan = normalizedBase(SharedConstants.trustedLANBaseURL)
+            if isAllowedServerURL(lan),
+               await ping(base: lan, token: token, timeout: 1.0) {
+                resolved = (lan, .lan)
+            } else {
+                resolved = (configured, configuredKind(configured))
+            }
         } else {
-            resolved = (normalizedBase(tunnel), .tunnel)
+            resolved = (configured, configuredKind(configured))
         }
         resolveLock.lock()
         resolvedCache = (resolved.base, resolved.kind, Date())
@@ -160,19 +146,20 @@ enum APIClient {
         return resolved
     }
 
+    private static func configuredKind(_ base: String) -> ConnectionKind {
+        guard let host = URL(string: base)?.host else { return .tunnel }
+        return isPrivateHost(host) ? .lan : .tunnel
+    }
+
     static func ping(base: String, token: String, timeout: TimeInterval) async -> Bool {
-        guard let url = URL(string: "\(normalizedBase(base))/api/app/ping") else { return false }
+        guard isAllowedServerURL(base),
+              let url = URL(string: "\(normalizedBase(base))/api/app/ping") else { return false }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = timeout
         request.setValue(token, forHTTPHeaderField: "X-App-Token")
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = timeout + 1
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
         do {
-            let (_, response) = try await session.data(for: request)
+            let (_, response) = try await controlSession.data(for: request)
             return (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
         } catch {
             return false
@@ -327,7 +314,9 @@ enum APIClient {
         /// Stable identity for the thumb/original disk caches. Size +
         /// creation time are included so a replaced file (same id,
         /// new content) never serves a stale cached image.
-        var cacheKey: String { "\(id)-\(size)-\(Int(createdAt))" }
+        var cacheKey: String {
+            "\(KeychainStore.serverIdentity)-\(id)-\(size)-\(Int(createdAt))"
+        }
     }
 
     private struct FilesResponse: Decodable {
@@ -535,14 +524,14 @@ enum APIClient {
         // (removeItem below would delete whatever it pointed at),
         // and concurrent downloads of same-named files must not
         // delete each other's result before the share sheet reads it.
-        let leaf = (file.name as NSString).lastPathComponent
+        let leaf = FileNameSafety.sanitizedDownloadName(
+            (file.name as NSString).lastPathComponent)
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("rafidrive-downloads", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory,
                                                 withIntermediateDirectories: true)
-        let destination = directory
-            .appendingPathComponent(leaf.isEmpty ? "file" : leaf)
+        let destination = directory.appendingPathComponent(leaf)
         try FileManager.default.moveItem(at: tempURL, to: destination)
         return destination
     }

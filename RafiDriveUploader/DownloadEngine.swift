@@ -78,6 +78,8 @@ struct DownloadItem: Codable, Identifiable, Equatable {
     var resumeData: Data?             // single-stream resume blob
     var segments: [DownloadSegment] = []
     var headers: [String: String] = [:]  // cookies/UA captured from browser
+    var etag: String? = nil
+    var transferGeneration: Int? = 0
     var retryCount = 0
     var errorMessage: String?
     var sha256: String?
@@ -387,6 +389,7 @@ final class DownloadEngine: NSObject, ObservableObject {
                 if let name = probe.name, !$0.name.contains(".") {
                     $0.name = name
                 }
+                $0.etag = probe.etag
             }
             self.persist()
             guard probe.acceptsRanges, probe.total >= 16 * 1024 * 1024,
@@ -412,7 +415,12 @@ final class DownloadEngine: NSObject, ObservableObject {
         }
     }
 
-    private struct Probe { var total: Int64; var acceptsRanges: Bool; var name: String? }
+    private struct Probe {
+        var total: Int64
+        var acceptsRanges: Bool
+        var name: String?
+        var etag: String?
+    }
 
     private nonisolated static func probe(item: DownloadItem) async -> Probe? {
         guard let url = URL(string: item.urlString) else { return nil }
@@ -428,9 +436,12 @@ final class DownloadEngine: NSObject, ObservableObject {
               (200..<400).contains(http.statusCode) else { return nil }
         let ranges = (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "")
             .lowercased().contains("bytes")
+        let etag = http.value(forHTTPHeaderField: "ETag")
+        let strong = (etag?.hasPrefix("W/") == true) ? nil : etag
         return Probe(total: http.expectedContentLength,
                      acceptsRanges: ranges,
-                     name: http.suggestedFilename)
+                     name: http.suggestedFilename,
+                     etag: strong)
     }
 
     private func makeSegments(_ id: UUID, total: Int64) {
@@ -460,6 +471,9 @@ final class DownloadEngine: NSObject, ObservableObject {
         var request = URLRequest(url: url)
         for (key, value) in item.headers { request.setValue(value, forHTTPHeaderField: key) }
         if let range { request.setValue(range, forHTTPHeaderField: "Range") }
+        if let etag = item.etag, !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-Range")
+        }
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         return request
     }
@@ -518,25 +532,67 @@ final class DownloadEngine: NSObject, ObservableObject {
 
     // MARK: - Completion
 
+    private var assembling: Set<UUID> = []
+    private var assembleAssertion: UIBackgroundTaskIdentifier = .invalid
+
     private func assemble(_ id: UUID) {
         guard let item = items.first(where: { $0.id == id }) else { return }
-        // Multi-GB concatenation in a background relaunch needs an
-        // assertion or iOS suspends us mid-copy.
-        var assertion = UIBackgroundTaskIdentifier.invalid
-        assertion = UIApplication.shared.beginBackgroundTask(
-            withName: "rafidrive-assemble") {
-            UIApplication.shared.endBackgroundTask(assertion)
-        }
-        defer { UIApplication.shared.endBackgroundTask(assertion) }
+        guard !item.segments.isEmpty, item.segments.allSatisfy({ $0.done }) else { return }
+        guard assembling.insert(id).inserted else { return }
+        beginAssembleAssertion()
         let destination = uniqueFileURL(name: item.name)
+        let partial = destination.appendingPathExtension("partial")
         let parts = partsDirectory(for: id)
-        // Streaming concatenation; runs in the background-relaunch
-        // window, so keep it plain file IO, no parsing.
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        let segments = item.segments
+        let expected = item.totalBytes
+        let generation = item.transferGeneration
+        Task.detached(priority: .utility) { [weak self] in
+            let result = Self.concatenate(segments: segments, parts: parts, partial: partial,
+                                          destination: destination, expected: expected)
+            await MainActor.run {
+                guard let self else { return }
+                self.assembling.remove(id)
+                self.endAssembleAssertion()
+                guard let current = self.items.first(where: { $0.id == id }),
+                      current.transferGeneration == generation else { return }
+                switch result {
+                case .success(let size):
+                    try? FileManager.default.removeItem(at: parts)
+                    self.finish(id, fileName: destination.lastPathComponent, size: size)
+                case .failure:
+                    try? FileManager.default.removeItem(at: partial)
+                    try? FileManager.default.removeItem(at: destination)
+                    self.update(id) { $0.segments = $0.segments.map {
+                        var s = $0; s.done = false; s.received = 0; return s } }
+                    self.fail(id, message: "تعذّر تجميع الملف", retryable: true)
+                }
+            }
+        }
+    }
+
+    private func beginAssembleAssertion() {
+        guard assembleAssertion == .invalid else { return }
+        assembleAssertion = UIApplication.shared.beginBackgroundTask(
+            withName: "rafidrive-assemble") { [weak self] in
+            Task { @MainActor in self?.endAssembleAssertion() }
+        }
+    }
+
+    private func endAssembleAssertion() {
+        guard assembleAssertion != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(assembleAssertion)
+        assembleAssertion = .invalid
+    }
+
+    nonisolated private static func concatenate(
+        segments: [DownloadSegment], parts: URL, partial: URL,
+        destination: URL, expected: Int64
+    ) -> Result<Int64, Error> {
+        FileManager.default.createFile(atPath: partial.path, contents: nil)
         do {
-            let writer = try FileHandle(forWritingTo: destination)
+            let writer = try FileHandle(forWritingTo: partial)
             defer { try? writer.close() }
-            for index in item.segments.indices {
+            for index in segments.indices {
                 let part = parts.appendingPathComponent("\(index).part")
                 let reader = try FileHandle(forReadingFrom: part)
                 while let chunk = try reader.read(upToCount: 4 * 1024 * 1024),
@@ -545,23 +601,24 @@ final class DownloadEngine: NSObject, ObservableObject {
                 }
                 try? reader.close()
             }
+            try writer.synchronize()
         } catch {
-            try? FileManager.default.removeItem(at: destination)
-            fail(id, message: "تعذّر تجميع الملف", retryable: true)
-            return
+            return .failure(error)
         }
         let size = (try? FileManager.default.attributesOfItem(
-            atPath: destination.path)[.size] as? Int64) ?? nil
-        if item.totalBytes > 0, let size, size != item.totalBytes {
-            try? FileManager.default.removeItem(at: destination)
-            update(id) { $0.segments = $0.segments.map {
-                var s = $0; s.done = false; s.received = 0; return s } }
-            fail(id, message: "حجم الملف غير مكتمل، إعادة محاولة", retryable: true)
-            return
+            atPath: partial.path)[.size] as? Int64) ?? 0
+        if expected > 0, size != expected {
+            return .failure(APIError.badResponse)
         }
-        try? FileManager.default.removeItem(at: parts)
-        finish(id, fileName: destination.lastPathComponent,
-               size: size ?? item.totalBytes)
+        do {
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.moveItem(at: partial, to: destination)
+            return .success(size)
+        } catch {
+            return .failure(error)
+        }
     }
 
     private func finish(_ id: UUID, fileName: String, size: Int64) {
@@ -827,16 +884,27 @@ final class DownloadEngine: NSObject, ObservableObject {
     }
 
     nonisolated static func sanitized(_ name: String) -> String {
-        let bad = CharacterSet(charactersIn: "/\\:?%*|\"<>")
-        let cleaned = name.components(separatedBy: bad).joined(separator: "-")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        // `.` / `..` survive the character filter and would walk
-        // out of Downloads/files via appendingPathComponent.
-        if cleaned.isEmpty || cleaned == "." || cleaned == ".."
-            || cleaned.allSatisfy({ $0 == "." }) {
-            return "ملف"
+        FileNameSafety.sanitizedDownloadName(name)
+    }
+
+    nonisolated static func fileLength(_ url: URL) -> Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? -1
+    }
+
+    nonisolated static func rangeMatches(_ http: HTTPURLResponse?,
+                                         segment: DownloadSegment) -> Bool {
+        guard let header = http?.value(forHTTPHeaderField: "Content-Range") else {
+            return false
         }
-        return String(cleaned.prefix(180))
+        // bytes start-end/total
+        let trimmed = header.replacingOccurrences(of: "bytes ", with: "")
+        let parts = trimmed.split(separator: "/")
+        guard let range = parts.first else { return false }
+        let bounds = range.split(separator: "-")
+        guard bounds.count == 2,
+              let start = Int64(bounds[0]),
+              let end = Int64(bounds[1]) else { return false }
+        return start == segment.start && end == segment.end
     }
 
     nonisolated static func httpFailureLine(_ status: Int) -> String {
@@ -1017,6 +1085,13 @@ extension DownloadEngine: URLSessionDownloadDelegate {
                 // "segment" is the whole file. Abort segmentation
                 // and keep it as the finished single-stream result.
                 if status == 200 {
+                    guard !self.upgrading.contains(parsed.itemID) else {
+                        try? FileManager.default.removeItem(at: staging)
+                        return
+                    }
+                    self.update(parsed.itemID) {
+                        $0.transferGeneration = ($0.transferGeneration ?? 0) + 1
+                    }
                     let ids = self.inflight.filter { $0.value.itemID == parsed.itemID }
                         .map { $0.key }
                     self.session.getAllTasks { tasks in
@@ -1030,6 +1105,27 @@ extension DownloadEngine: URLSessionDownloadDelegate {
                     self.update(parsed.itemID) { $0.segments = [] }
                     self.completeSingle(parsed.itemID, staging: staging,
                                         suggested: suggested)
+                    return
+                }
+                guard status == 206,
+                      parsed.segment < item.segments.count,
+                      Self.rangeMatches(http, segment: item.segments[parsed.segment]),
+                      Self.fileLength(staging) == item.segments[parsed.segment].length
+                else {
+                    try? FileManager.default.removeItem(at: staging)
+                    self.fail(parsed.itemID, message: "جزء التنزيل غير مطابق",
+                              retryable: true, segment: parsed.segment)
+                    return
+                }
+                if let etag = item.etag, let got = http?.value(forHTTPHeaderField: "ETag"),
+                   got != etag {
+                    try? FileManager.default.removeItem(at: staging)
+                    self.update(parsed.itemID) {
+                        $0.segments = []
+                        $0.etag = nil
+                        $0.transferGeneration = ($0.transferGeneration ?? 0) + 1
+                    }
+                    self.startSingle(parsed.itemID)
                     return
                 }
                 let part = self.partsDirectory(for: parsed.itemID)

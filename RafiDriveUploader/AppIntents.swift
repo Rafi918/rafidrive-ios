@@ -33,11 +33,17 @@ struct UploadFileIntent: AppIntent {
         } else {
             // Fallback for providers that only hand over in-memory data.
             let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent(file.filename)
-            try file.data.write(to: tempURL, options: .atomic)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+                .appendingPathComponent(FileNameSafety.sanitizedDownloadName(file.filename))
+            try FileManager.default.createDirectory(
+                at: tempURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try await Task.detached {
+                try file.data.write(to: tempURL, options: .atomic)
+            }.value
             item = try QueueStore.importFile(from: tempURL, folder: destinationFolder,
                                              suggestedName: file.filename)
-            try? FileManager.default.removeItem(at: tempURL)
+            try? FileManager.default.removeItem(at: tempURL.deletingLastPathComponent())
         }
         UploadEngine.shared.enqueue([item])
         return .result(dialog: "بدأ رفع \(item.name)")
@@ -138,6 +144,12 @@ struct SendControlCommandIntent: AppIntent {
     var command: String
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        if AutoBackupStore.biometricLock {
+            let unlocked = await BiometricGate.authenticate(reason: "تنفيذ أمر تحكم")
+            guard unlocked else {
+                return .result(dialog: "التطبيق مقفول")
+            }
+        }
         guard ControlKeychain.isConfigured else {
             return .result(dialog: "افتح RafiDrive وأدخل رابط التحكم ورمز الاقتران أولاً")
         }
@@ -147,11 +159,20 @@ struct SendControlCommandIntent: AppIntent {
         }
         let client = ControlAPIClient()
         let sessionID = UUID().uuidString
-        _ = try? await client.warmup(sessionID: sessionID, source: "siri")
+        async let warm: Void = {
+            _ = try? await client.warmup(sessionID: sessionID, source: "siri")
+        }()
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        _ = await warm
         do {
             var response = try await client.command(
                 sessionID: sessionID, source: "siri", text: text)
-            if let confirmation = response.controlConfirmation {
+            var depth = 0
+            var answered: Set<String> = []
+            while let confirmation = response.controlConfirmation, depth < 3 {
+                depth += 1
+                if answered.contains(confirmation.id) { break }
+                answered.insert(confirmation.id)
                 let approved = confirmation.matchesExplicitCommand(text)
                 response = try await client.confirm(
                     sessionID: sessionID, confirmationID: confirmation.id,
@@ -159,6 +180,9 @@ struct SendControlCommandIntent: AppIntent {
                 if !approved {
                     return .result(dialog: "توقف: إجراء لم تطلبه")
                 }
+            }
+            if response.controlConfirmation != nil {
+                return .result(dialog: "توقف: إجراء لم تطلبه")
             }
             return .result(dialog: "\(response.displayLine)")
         } catch {

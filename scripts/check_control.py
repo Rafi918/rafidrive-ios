@@ -124,8 +124,23 @@ check("session owns speech so lock screen cannot kill listening",
 check("pairing validates URL and 6-digit code",
       "isValidPairingCode" in all_swift
       and "isValidBaseURL(trimmed)" in all_swift)
-check("IPv6 private-host check requires a colon",
-      'host.contains(":")' in all_swift)
+check("shared endpoint validator uses inet_pton masks",
+      "inet_pton" in read(ROOT / "SharedCore" / "EndpointValidator.swift")
+      and "EndpointValidator" in models)
+check("LAN discovery never happens without explicit trust",
+      "lanTrustEnabled" in read(ROOT / "SharedEngine" / "APIClient.swift")
+      and "lanBaseURL" in read(ROOT / "SharedCore" / "SharedConstants.swift"))
+check("payment confirmation requires every execution field",
+      "recipientOK || textOK" not in models
+      and "ControlConfirmationLogic" in models)
+check("resolved macro payload is stored for confirmation",
+      "rewritten" in read(APP / "ControlSession.swift")
+      or "sendToServer(rewritten" in read(APP / "ControlSession.swift"))
+check("cancel is detected before the command queue",
+      "bargeInCancel" in read(APP / "ControlSession.swift")
+      and "isCancel(clean)" in read(APP / "ControlSession.swift"))
+check("stopContinuous invalidates startGeneration",
+      "startGeneration &+= 1" in read(APP / "ControlSpeech.swift"))
 check("confirmation awaited before continuous success haptic",
       "return await answerConfirmation" in all_swift)
 check("tier-0 local router with server fallback",
@@ -133,12 +148,15 @@ check("tier-0 local router with server fallback",
       and "sendToServer" in all_swift
       and "normalized_text" in all_swift)
 check("unrecognized speech is never dropped locally",
-      "Zero dead-ends" in all_swift)
+      "sendToServer" in read(APP / "ControlSession.swift")
+      and "resolveAction" in read(APP / "ControlSession.swift"))
 check("compound utterances are not half-executed",
       "isCompound" in all_swift)
 check("iraqi dialect and ASR aliases",
-      "افتحلي" in all_swift and "وتساب" in all_swift
-      and "خابر" in all_swift and "دورلي" in all_swift)
+      "افتحلي" in read(ROOT / "SharedCore" / "ControlPhrase.swift")
+      and "وتساب" in read(ROOT / "SharedCore" / "ControlPhrase.swift")
+      and "خابر" in read(ROOT / "SharedCore" / "ControlPhrase.swift")
+      and "دورلي" in read(ROOT / "SharedCore" / "ControlPhrase.swift"))
 check("wake word gate",
       "stripWakeWord" in all_swift and "wakeWordEnabled" in all_swift)
 check("arabic TTS coordinated with capture pause",
@@ -150,10 +168,18 @@ check("barge-in cancel phrases",
 check("now playing remote commands",
       "MPRemoteCommandCenter" in all_swift)
 check("fuzzy macro matching",
-      "levenshtein" in all_swift)
+      "MacroMatcher" in read(APP / "ControlMacros.swift")
+      and "levenshtein" in read(ROOT / "SharedCore" / "ControlPhrase.swift"))
 check("voice confirm without sheets",
       "awaitingVoiceConfirm" in all_swift
       and "confirmationDialog" not in all_swift)
+check("control profiles and countdown cancel",
+      "ControlProfile" in all_swift
+      and "countdownSeconds" in all_swift
+      and "وضع القيادة" in read(ROOT / "SharedCore" / "ControlProfile.swift"))
+check("optional rich Kali fields stay backward compatible",
+      "ControlRichResponse" in all_swift
+      and "suggested_followups" in read(ROOT / "SharedCore" / "ControlRichResponse.swift"))
 
 # Signing surface untouched (hashes recorded 2026-12-27 pre-merge)
 expected = {
@@ -174,11 +200,13 @@ check("plist background modes include audio (continuous listening "
 check("plist url scheme",
       plist["CFBundleURLTypes"][0]["CFBundleURLSchemes"] == ["rafidrive"])
 
-# Balanced braces per file (cheap syntax smoke check)
+# Balanced braces per file (cheap syntax smoke check). Ignore braces
+# that appear inside string literals such as macro placeholders.
 for path in control_files:
     text = read(path)
+    stripped = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
     check(f"balanced braces {path.name}",
-          text.count("{") == text.count("}"))
+          stripped.count("{") == stripped.count("}"))
 
 print(f"\n{len(failures)} failure(s)")
 sys.exit(1 if failures else 0)

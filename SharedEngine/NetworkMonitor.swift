@@ -50,6 +50,7 @@ final class NetworkMonitor {
             self._isOnline = path.status == .satisfied
             self._hasReceivedPath = true
             self.stateLock.unlock()
+            APIClient.invalidateResolvedBase()
             self.onChange?()
             self.notifyObservers()
         }

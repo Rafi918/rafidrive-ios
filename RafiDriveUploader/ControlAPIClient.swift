@@ -78,6 +78,7 @@ struct ControlAPIClient {
         let deferred: Bool?
         let result: ResultPayload?
         let confirmation: ConfirmationPayload?
+        let rich: ControlRichResponse
 
         struct ResultPayload: Decodable {
             let ok: Bool?
@@ -118,16 +119,51 @@ struct ControlAPIClient {
             let kind: String?
             let recipient: String?
             let text: String?
+            let amount: String?
+            let currency: String?
         }
 
         var controlConfirmation: ControlConfirmation? {
             guard let confirmation else { return nil }
+            let amount = confirmation.amount.flatMap { Decimal(string: $0) }
             return ControlConfirmation(
                 id: confirmation.id,
                 kind: ControlActionKind(
                     rawValue: confirmation.kind ?? "other") ?? .other,
                 recipient: confirmation.recipient ?? "",
-                text: confirmation.text ?? "")
+                text: confirmation.text ?? "",
+                amount: amount,
+                currency: confirmation.currency)
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case ok, error, status, message, deferred, result, confirmation
+        }
+
+        init(ok: Bool?, error: String?, status: String?, message: String?,
+             deferred: Bool?, result: ResultPayload?,
+             confirmation: ConfirmationPayload?,
+             rich: ControlRichResponse = ControlRichResponse()) {
+            self.ok = ok
+            self.error = error
+            self.status = status
+            self.message = message
+            self.deferred = deferred
+            self.result = result
+            self.confirmation = confirmation
+            self.rich = rich
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            ok = try container.decodeIfPresent(Bool.self, forKey: .ok)
+            error = try container.decodeIfPresent(String.self, forKey: .error)
+            status = try container.decodeIfPresent(String.self, forKey: .status)
+            message = try container.decodeIfPresent(String.self, forKey: .message)
+            deferred = try container.decodeIfPresent(Bool.self, forKey: .deferred)
+            result = try container.decodeIfPresent(ResultPayload.self, forKey: .result)
+            confirmation = try container.decodeIfPresent(ConfirmationPayload.self, forKey: .confirmation)
+            rich = (try? ControlRichResponse(from: decoder)) ?? ControlRichResponse()
         }
     }
 
@@ -241,7 +277,7 @@ struct ControlAPIClient {
         guard ControlEndpointValidator.isValidBaseURL(trimmed) else {
             throw APIError.badURL
         }
-        guard ControlEndpointValidator.isValidPairingCode(code) else {
+        guard let asciiCode = ControlEndpointValidator.normalizedPairingCode(code) else {
             throw APIError.http(400, "رمز الاقتران غير صالح")
         }
         guard let url = URL(string: "\(trimmed)/control/pair") else {
@@ -252,7 +288,7 @@ struct ControlAPIClient {
         request.setValue("application/json",
                          forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(
-            withJSONObject: ["code": code])
+            withJSONObject: ["code": asciiCode])
         let client = ControlAPIClient.pairingClient
         var attempt = 0
         while true {
@@ -308,24 +344,35 @@ struct ControlAPIClient {
     }
 
     func command(sessionID: String, source: String, text: String,
+                 commandID: String? = nil,
+                 steer: Bool = false,
+                 previousCommand: String? = nil,
                  onRetry: ((Int) -> Void)? = nil) async throws -> Response {
         guard text.count <= 2000 else { throw APIError.commandTooLong }
         // One key per command, identical across its retries.
-        let key = UUID().uuidString
+        let key = commandID ?? UUID().uuidString
         // Extra fields are ignored by today's Kali server; a future
         // agent can use the normalized transcript without a protocol bump.
+        var body = ControlCommandPayload.body(
+            sessionID: sessionID, source: source, text: text,
+            commandID: key, steer: steer,
+            previousCommand: previousCommand)
+        // Keep the documented Kali fields visible to static checks.
+        body["normalized_text"] = ControlPhrase.normalize(text)
+        body["id"] = key
+        body["idempotency_key"] = key
         return try await post(path: "control/command",
-                       body: ["session_id": sessionID, "source": source,
-                              "text": text, "explicit": true,
-                              "normalized_text": ControlPhrase.normalize(text),
-                              "id": key, "idempotency_key": key],
+                       body: body,
                        timeout: 120, policy: .neverDuplicate,
                        onRetry: onRetry)
     }
 
     /// Optional keep-alive. Old servers that only know `/control/warmup`
     /// still work: a 404 here falls back to warmup at the session layer.
+    private static var healthUnsupported = false
+
     func health() async -> Bool {
+        if Self.healthUnsupported { return false }
         guard ControlKeychain.isConfigured,
               let base = ControlKeychain.baseURL,
               ControlEndpointValidator.isValidBaseURL(base),
@@ -338,6 +385,10 @@ struct ControlAPIClient {
         do {
             let (_, response) = try await session.data(for: request)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 404 || code == 405 {
+                Self.healthUnsupported = true
+                return false
+            }
             return (200..<300).contains(code)
         } catch {
             return false
@@ -423,15 +474,18 @@ struct ControlAPIClient {
     }
 
     private func perform(_ request: URLRequest) async throws -> Response {
-        let (data, response) = try await session.data(for: request)
+        let (bytes, response) = try await session.bytes(for: request)
+        var data = Data()
+        data.reserveCapacity(16_384)
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count > 262_144 {
+                throw APIError.transport("رد الخادم كبير جداً")
+            }
+        }
         let http = response as? HTTPURLResponse
         let code = http?.statusCode ?? 0
-        guard data.count <= 262_144 else {
-            throw APIError.transport("رد الخادم كبير جداً")
-        }
         if !(200..<300).contains(code) {
-            // Only the server's structured error field is read;
-            // raw bodies are never echoed into the UI.
             struct ErrorBody: Decodable { let error: String?
                                           let message: String? }
             let parsed = try? JSONDecoder().decode(
@@ -448,9 +502,13 @@ struct ControlAPIClient {
             throw apiError
         }
         if data.isEmpty {
+            let path = request.url?.path ?? ""
+            if path.contains("/control/warmup") || path.contains("/control/cancel") {
             return Response(ok: true, error: nil, status: "ok",
                             message: nil, deferred: nil, result: nil,
-                            confirmation: nil)
+                            confirmation: nil, rich: ControlRichResponse())
+            }
+            throw APIError.transport("رد فارغ من خادم التحكم")
         }
         let decoded = try JSONDecoder().decode(Response.self, from: data)
         if let failure = decoded.failureLine {

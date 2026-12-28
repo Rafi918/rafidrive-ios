@@ -284,6 +284,8 @@ enum ControlPairing {
                 guard !finished else { lock.unlock(); return }
                 finished = true
                 lock.unlock()
+                browser.browseResultsChangedHandler = nil
+                browser.stateUpdateHandler = nil
                 browser.cancel()
                 continuation.resume(returning: names)
             }
@@ -298,11 +300,13 @@ enum ControlPairing {
             }
             browser.stateUpdateHandler = { state in
                 if case .failed = state { finish([]) }
+                if case .cancelled = state { finish([]) }
             }
             browser.start(queue: .global(qos: .userInitiated))
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
                 finish([])
             }
+            // Handlers are cleared inside finish() via browser.cancel().
         }
     }
 
@@ -393,6 +397,7 @@ enum ControlExperimental {
                 guard !finished else { lock.unlock(); return }
                 finished = true
                 lock.unlock()
+                connection.stateUpdateHandler = nil
                 connection.cancel()
                 continuation.resume(returning: value)
             }

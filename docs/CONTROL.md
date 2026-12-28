@@ -27,9 +27,9 @@ Architecture: `~/workspace/iphone-control/architecture-2026-12-27/SYNTHESIS.md`
   named send/post/delete/pay runs directly. Invisible protection only:
   an action not in his command (injected screen content, unexpected
   payment/OTP) is auto-rejected server-side and shown as one plain
-  status line «توقف: إجراء لم تطلبه». Matching is strict (recipient +
-  full text must appear in his words) so screen text cannot ride on
-  his permission.
+  status line «توقف: إجراء لم تطلبه». Matching requires every
+  execution-relevant field (kind, recipient, amount, currency, content)
+  so a matching name alone cannot approve a different payment.
 
 ## Experimental modules — feature flag, default OFF
 

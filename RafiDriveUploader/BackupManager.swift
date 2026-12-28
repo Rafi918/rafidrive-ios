@@ -144,8 +144,8 @@ final class BackupManager: NSObject, ObservableObject, PHPhotoLibraryChangeObser
         if !stoppedOnFailure && !hitBatchLimit {
             let options = PHFetchOptions()
             options.predicate = NSPredicate(
-                format: "creationDate > %@ AND (mediaType == %d OR mediaType == %d)",
-                watermark as NSDate,
+                format: "(creationDate > %@ OR modificationDate > %@) AND (mediaType == %d OR mediaType == %d)",
+                watermark as NSDate, watermark as NSDate,
                 PHAssetMediaType.image.rawValue,
                 PHAssetMediaType.video.rawValue)
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
@@ -207,6 +207,9 @@ final class BackupManager: NSObject, ObservableObject, PHPhotoLibraryChangeObser
             items[index].sourceAssetID = asset.localIdentifier
         }
         BackupAssetStore.markPending(asset.localIdentifier)
+        BackupAssetStore.recordExpected(
+            assetID: asset.localIdentifier,
+            resourceIDs: Set(items.map(\.id.uuidString)))
         UploadEngine.shared.enqueue(items)
     }
 
@@ -226,7 +229,9 @@ final class BackupManager: NSObject, ObservableObject, PHPhotoLibraryChangeObser
         } else if let video = resources.first(where: { $0.type == .video }) {
             chosen.append(video)
         }
-        if let paired = resources.first(where: { $0.type == .pairedVideo }) {
+        if let editedPaired = resources.first(where: { $0.type == .fullSizePairedVideo }) {
+            chosen.append(editedPaired)
+        } else if let paired = resources.first(where: { $0.type == .pairedVideo }) {
             chosen.append(paired)
         }
         // No usable resource: fail loudly so the watermark does not
@@ -239,7 +244,8 @@ final class BackupManager: NSObject, ObservableObject, PHPhotoLibraryChangeObser
                 let tempDir = FileManager.default.temporaryDirectory
                     .appendingPathComponent(UUID().uuidString, isDirectory: true)
                 let tempURL = tempDir
-                    .appendingPathComponent(resource.originalFilename)
+                    .appendingPathComponent(
+                        FileNameSafety.sanitizedDownloadName(resource.originalFilename))
                 defer { try? FileManager.default.removeItem(at: tempDir) }
                 try FileManager.default.createDirectory(
                     at: tempDir, withIntermediateDirectories: true)

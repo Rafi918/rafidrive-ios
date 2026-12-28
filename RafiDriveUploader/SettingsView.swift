@@ -23,6 +23,8 @@ struct SettingsView: View {
     @State private var travelMode = AutoBackupStore.travelMode
     @State private var mirrorPlanned = AutoBackupStore.mirrorPlanned
     @State private var contactsStatus: String?
+    @State private var lanTrust = SharedConstants.lanTrustEnabled
+    @State private var lanURL = SharedConstants.trustedLANBaseURL
 
     private var hasStoredToken: Bool { !(KeychainStore.appToken ?? "").isEmpty }
     private var canSave: Bool {
@@ -47,6 +49,14 @@ struct SettingsView: View {
                         .environment(\.layoutDirection, .leftToRight)
                     TextField("المجلد الافتراضي (اختياري)", text: $folder)
                         .autocorrectionDisabled()
+                    Toggle("الوثوق بعنوان الشبكة المحلية", isOn: $lanTrust)
+                    if lanTrust {
+                        TextField("رابط الشبكة المحلية", text: $lanURL)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .environment(\.layoutDirection, .leftToRight)
+                    }
                 }
                 .listRowBackground(
                     Color(.secondarySystemBackground).opacity(0.55))
@@ -68,7 +78,7 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 } footer: {
-                    Text("يجرّب الشبكة المحلية أولاً، ثم النفق.")
+                    Text("يفحص الرابط المحفوظ. الشبكة المحلية تُستخدم فقط بعد الوثوق بها.")
                 }
                 .listRowBackground(
                     Color(.secondarySystemBackground).opacity(0.55))
@@ -158,6 +168,11 @@ struct SettingsView: View {
                         Label("قفل بالبصمة أو الوجه", systemImage: "faceid")
                     }
                     .onChange(of: biometricLock) { _, value in
+                        if value, !BiometricGate.canEnableLock() {
+                            biometricLock = false
+                            AutoBackupStore.biometricLock = false
+                            return
+                        }
                         AutoBackupStore.biometricLock = value
                     }
                     Button {
@@ -263,9 +278,18 @@ struct SettingsView: View {
     }
 
     private func save() {
-        KeychainStore.serverURL = APIClient.normalizedBase(serverURL)
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanToken.isEmpty { KeychainStore.appToken = cleanToken }
+        let url = APIClient.normalizedBase(serverURL)
+        guard KeychainStore.saveCredentials(
+            url: url, token: cleanToken.isEmpty ? nil : cleanToken) else {
+            testResult = "تغيّر الرابط — أدخل التوكن من جديد"
+            return
+        }
+        SharedConstants.lanTrustEnabled = lanTrust
+        if lanTrust {
+            SharedConstants.trustedLANBaseURL = APIClient.normalizedBase(lanURL)
+        }
+        APIClient.invalidateResolvedBase()
         KeychainStore.folder = folder.trimmingCharacters(in: .whitespaces)
         savedCount += 1
         UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -280,15 +304,17 @@ struct SettingsView: View {
         isTesting = true
         defer { isTesting = false }
         let effectiveToken = token.isEmpty ? (KeychainStore.appToken ?? "") : token
-        let lanOK = await APIClient.ping(base: SharedConstants.lanBaseURL,
-                                         token: effectiveToken, timeout: 1.5)
-        if lanOK {
-            testResult = "المحلي يعمل ✓"
-            return
+        if lanTrust {
+            let lanOK = await APIClient.ping(base: lanURL,
+                                             token: effectiveToken, timeout: 1.5)
+            if lanOK {
+                testResult = "المحلي يعمل ✓"
+                return
+            }
         }
         let tunnelOK = await APIClient.ping(base: serverURL, token: effectiveToken,
                                             timeout: 8)
-        testResult = tunnelOK ? "النفق يعمل ✓ (المحلي غير متاح)"
+        testResult = tunnelOK ? "الخادم يعمل ✓"
                               : "لا رد — تحقق من الرابط والتوكن"
     }
 }

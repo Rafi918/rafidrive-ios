@@ -2,15 +2,21 @@ import LocalAuthentication
 import SwiftUI
 
 /// Face ID / Touch ID gate (app lock + secret folder). Falls back to
-/// device passcode; if biometrics are unavailable the gate opens rather
-/// than locking the owner out of his own vault.
+/// device passcode. When the owner enabled the lock, an unavailable
+/// policy fails closed instead of granting access.
 enum BiometricGate {
+    static func canEnableLock() -> Bool {
+        let context = LAContext()
+        var error: NSError?
+        return context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error)
+    }
+
     static func authenticate(reason: String) async -> Bool {
         let context = LAContext()
         var error: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication,
                                         error: &error) else {
-            return true
+            return !AutoBackupStore.biometricLock
         }
         return await withCheckedContinuation { continuation in
             context.evaluatePolicy(.deviceOwnerAuthentication,
