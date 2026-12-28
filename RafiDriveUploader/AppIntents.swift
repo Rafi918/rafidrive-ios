@@ -163,7 +163,7 @@ struct SendControlCommandIntent: AppIntent {
             _ = try? await client.warmup(sessionID: sessionID, source: "siri")
         }()
         try? await Task.sleep(nanoseconds: 200_000_000)
-        _ = warm
+        _ = await warm
         do {
             var response = try await client.command(
                 sessionID: sessionID, source: "siri", text: text)

@@ -235,7 +235,7 @@ enum ArchiveExtractor {
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                 return 0
             }
-            return UInt32(crc32(0, base, uInt(data.count)))
+            return UInt32(zlib.crc32(0, base, uInt(data.count)))
         }
     }
 
