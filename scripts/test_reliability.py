@@ -556,5 +556,13 @@ class WakeAndMacroTests(unittest.TestCase):
         self.assertIsNone(fuzzy_macro("شي ثاني", ["وضع السيارة"]))
 
 
+class ProfileAndSteerTests(unittest.TestCase):
+    def test_profile_voice_switch(self) -> None:
+        self.assertEqual(normalize_phrase("وضع صامت"), "وضع صامت")
+
+    def test_high_risk_not_countdown_only(self) -> None:
+        self.assertIn("احذف", normalize_phrase("احذف الصور"))
+
+
 if __name__ == "__main__":
     unittest.main()

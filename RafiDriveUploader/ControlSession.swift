@@ -19,6 +19,13 @@ final class ControlSession: ObservableObject {
     @Published private(set) var lastNetworkMs: Int?
     @Published private(set) var timeline: [String] = []
     @Published private(set) var awaitingVoiceConfirm = false
+    @Published private(set) var countdownSeconds: Int?
+    @Published private(set) var countdownPreview: String?
+    @Published private(set) var lastConfidence: Double?
+    @Published private(set) var lastScreenDigest: String?
+    @Published private(set) var suggestedFollowups: [String] = []
+    @Published var profile: ControlProfile = ControlPrefs.profile
+    var appLocked = false
 
     private let client = ControlAPIClient()
     /// Owned here so biometric lock / tab recreation cannot tear
@@ -46,6 +53,11 @@ final class ControlSession: ObservableObject {
     private var confirmationDepth = 0
     private var activeCommandID: String?
     private var executing = false
+    private var warmupGate = SpeculativeWarmupGate()
+    private var countdownTask: Task<Void, Never>?
+    private var countdownCancelled = false
+    private var pendingSteer = false
+    private var previousSteerCommand: String?
     static let stopWords: Set<String> = [
         "كافي", "خلص", "خلاص", "انتهى", "انتهي", "بس كافي", "بس خلص",
         "كافي خلص", "وقف الاستماع", "ايقاف الاستماع", "وقف"]
@@ -215,6 +227,9 @@ final class ControlSession: ObservableObject {
             if self.utteranceHeardAt == nil { self.utteranceHeardAt = Date() }
             self.armSilenceWatchdog(speech: speech)
         }
+        speech.onPartial = { [weak self] partial in
+            self?.considerSpeculativeWarmup(partial)
+        }
         speech.onUtterance = { [weak self, weak speech] text in
             guard let self, let speech else { return }
             let clean = text.trimmingCharacters(
@@ -227,8 +242,20 @@ final class ControlSession: ObservableObject {
                 Task { await self.speak("وقفت الاستماع") }
                 return
             }
-            if ControlLocalRouter.isCancel(clean) {
+            if self.awaitingVoiceConfirm == false, self.countdownSeconds == nil,
+               self.handleImmediateLocalWord(clean) { return }
+            if ControlLocalRouter.isCancel(clean) || ControlProfilePolicy.localWord(clean) == .cancel {
                 self.bargeInCancel()
+                return
+            }
+            if self.countdownSeconds != nil,
+               ControlLocalRouter.isDeny(clean) || ControlProfilePolicy.localWord(clean) == .cancel {
+                self.cancelCountdown()
+                self.bargeInCancel()
+                return
+            }
+            if self.executing, let steer = ControlProfilePolicy.steer(from: clean) {
+                self.applySteer(steer)
                 return
             }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -283,7 +310,9 @@ final class ControlSession: ObservableObject {
         confirmArmedUntil = nil
         utteranceHeardAt = nil
         speech.onUtterance = nil
+        speech.onPartial = nil
         speech.onActivity = nil
+        cancelCountdown()
         speech.stopContinuous()
         ControlNowPlaying.shared.deactivate()
         ControlVoiceFeedback.shared.stop()
@@ -291,6 +320,7 @@ final class ControlSession: ObservableObject {
     }
 
     private func bargeInCancel() {
+        cancelCountdown()
         commandGeneration += 1
         commandChain?.cancel()
         commandChain = nil
@@ -371,10 +401,33 @@ final class ControlSession: ObservableObject {
             setIdleTimerDisabled(false)
         }
 
-        if ControlLocalRouter.isCancel(command),
-           state.isBusy || awaitingVoiceConfirm || executing {
+        if pendingConfirm == nil, countdownSeconds == nil,
+           handleImmediateLocalWord(command) { return true }
+        if countdownSeconds != nil,
+           ControlProfilePolicy.localWord(command) == .cancel
+            || ControlLocalRouter.isCancel(command)
+            || ControlLocalRouter.isDeny(command) {
+            cancelCountdown()
             bargeInCancel()
             return false
+        }
+
+        if ControlLocalRouter.isCancel(command) || ControlProfilePolicy.localWord(command) == .cancel,
+           state.isBusy || awaitingVoiceConfirm || executing || countdownSeconds != nil {
+            bargeInCancel()
+            return false
+        }
+
+        if executing, let steer = ControlProfilePolicy.steer(from: command) {
+            applySteer(steer)
+            return true
+        }
+
+        if let switched = ControlProfilePolicy.profile(fromVoice: command) {
+            setProfile(switched)
+            state = .done("الوضع: \(switched.arabicLabel)")
+            await speak("وضع \(switched.arabicLabel)")
+            return true
         }
 
         if let pending = pendingConfirm {
@@ -413,13 +466,17 @@ final class ControlSession: ObservableObject {
         activeCommandID = context.commandID
 
         let resolved = resolveAction(command)
-        if requiresConfirmation(resolved, command: command) {
+        if requiresConfirmation(resolved, command: command)
+            || ControlProfilePolicy.shouldConfirm(command: command, profile: profile) {
             pendingConfirm = .local(match: resolved.match, command: resolved.payload, source: source)
             awaitingVoiceConfirm = true
             confirmArmedUntil = Date().addingTimeInterval(12)
             state = .done("أمر حسّاس — گول أكّد أو لا")
             await speak("هذا أمر حساس. گول أكد أو لا")
             return false
+        }
+        if ControlProfilePolicy.shouldCountdown(command: command, profile: profile) {
+            return await runCountdown(resolved, context: context, started: started)
         }
         return await execute(resolved, context: context, started: started)
     }
@@ -542,6 +599,8 @@ final class ControlSession: ObservableObject {
             let response = try await client.command(
                 sessionID: context.sessionID, source: context.source, text: command,
                 commandID: context.commandID,
+                steer: pendingSteer,
+                previousCommand: previousSteerCommand,
                 onRetry: { [weak self] _ in
                     Task { @MainActor in
                         if self?.state == .sending {
@@ -618,11 +677,18 @@ final class ControlSession: ObservableObject {
             return await answerConfirmation(confirmation, approved: false, context: context)
         }
         let message = response.displayLine
+        lastConfidence = response.rich.confidence
+        lastScreenDigest = response.rich.screenDigest
+        suggestedFollowups = response.rich.suggestedFollowups ?? []
         record(command: context.command, outcome: message, succeeded: true,
                source: context.source, latencyMs: lastLatencyMs,
                sttMs: lastSTTMs, networkMs: lastNetworkMs)
         state = .done(message)
         connectionLabel = "الخادم جاهز"
+        pendingSteer = false
+        previousSteerCommand = nil
+        publishLiveStatus("انتهى")
+        ControlFollowUpNotifier.post(result: message, profile: profile)
         await speak(message)
         return true
     }
@@ -648,10 +714,102 @@ final class ControlSession: ObservableObject {
     }
 
     private func speak(_ text: String) async {
-        guard ControlPrefs.ttsEnabled else { return }
+        guard ControlPrefs.ttsEnabled, profile.speaksResults else { return }
         speech.pauseCapture(reason: .tts)
         await ControlVoiceFeedback.shared.speak(text)
         if continuousActive { speech.resumeCapture(reason: .tts) }
+    }
+
+    func setProfile(_ value: ControlProfile) {
+        profile = value
+        ControlPrefs.profile = value
+        if value == .silent {
+            ControlVoiceFeedback.shared.stop()
+        }
+    }
+
+    func cancelCountdown() {
+        countdownCancelled = true
+        countdownTask?.cancel()
+        countdownTask = nil
+        countdownSeconds = nil
+        countdownPreview = nil
+    }
+
+    func handleNotificationFollowUp(_ text: String) {
+        if AutoBackupStore.biometricLock && appLocked {
+            state = .failed("التطبيق مقفول")
+            return
+        }
+        send(command: text, source: "notification")
+    }
+
+    private func considerSpeculativeWarmup(_ partial: String) {
+        guard ControlKeychain.isConfigured else { return }
+        guard warmupGate.shouldFire(partial: partial) else { return }
+        warmup(source: "partial")
+    }
+
+    @discardableResult
+    private func handleImmediateLocalWord(_ raw: String) -> Bool {
+        guard let word = ControlProfilePolicy.localWord(raw) else { return false }
+        switch word {
+        case .stop:
+            if continuousActive { stopContinuous(speech: speech) }
+            bargeInCancel()
+            state = .done("وقفت")
+        case .cancel:
+            bargeInCancel()
+        case .wait:
+            speech.pauseCapture(reason: .user)
+            state = .listening
+            note("منتظر")
+        case .resume:
+            speech.resumeCapture(reason: .user)
+            state = .listening
+        case .hush:
+            ControlVoiceFeedback.shared.stop()
+            speech.resumeCapture(reason: .tts)
+        }
+        return true
+    }
+
+    private func applySteer(_ steer: ControlSteerKind) {
+        let previous = lastCommand
+        bargeInCancel()
+        pendingSteer = true
+        previousSteerCommand = previous
+        switch steer {
+        case .undo:
+            send(command: "تراجع عن: \(previous)", source: "steer")
+        case .replace(let next):
+            send(command: next, source: "steer")
+        }
+    }
+
+    private func runCountdown(_ action: ResolvedAction, context: ExecutionContext,
+                              started: Date) async -> Bool {
+        countdownCancelled = false
+        countdownPreview = action.payload
+        publishLiveStatus("ينفّذ بعد ٣ ثوانٍ: \(action.payload)")
+        for remaining in stride(from: CountdownPolicy.seconds, through: 1, by: -1) {
+            countdownSeconds = remaining
+            state = .done("إرسال خلال \(remaining) — إلغاء أو گول الغي")
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if countdownCancelled || !isCurrent(context) {
+                cancelCountdown()
+                state = .done("ألغيت الإرسال")
+                return false
+            }
+        }
+        countdownSeconds = nil
+        countdownPreview = nil
+        return await execute(action, context: context, started: started)
+    }
+
+    private func publishLiveStatus(_ status: String) {
+        ControlNowPlaying.shared.publish(
+            listening: speech.isCaptureActive, status: status)
     }
 
     private func setIdleTimerDisabled(_ disabled: Bool) {

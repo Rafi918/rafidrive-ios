@@ -36,6 +36,7 @@ final class ControlSpeech: ObservableObject {
     private var task: SFSpeechRecognitionTask?
     private var autoStop: DispatchWorkItem?
     var onUtterance: ((String) -> Void)?
+    var onPartial: ((String) -> Void)?
     var onActivity: (() -> Void)?
     private(set) var continuous = false
     private var silenceTimer: DispatchWorkItem?
@@ -261,6 +262,7 @@ final class ControlSpeech: ObservableObject {
                     utteranceStarted = Date()
                 }
                 onActivity?()
+                onPartial?(text)
                 if let started = utteranceStarted,
                    Date().timeIntervalSince(started) > 8 {
                     holdIncomplete("الجملة طويلة — كمّل أو أعد الأمر")

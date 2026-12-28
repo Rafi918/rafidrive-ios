@@ -173,6 +173,13 @@ check("fuzzy macro matching",
 check("voice confirm without sheets",
       "awaitingVoiceConfirm" in all_swift
       and "confirmationDialog" not in all_swift)
+check("control profiles and countdown cancel",
+      "ControlProfile" in all_swift
+      and "countdownSeconds" in all_swift
+      and "وضع القيادة" in read(ROOT / "SharedCore" / "ControlProfile.swift"))
+check("optional rich Kali fields stay backward compatible",
+      "ControlRichResponse" in all_swift
+      and "suggested_followups" in read(ROOT / "SharedCore" / "ControlRichResponse.swift"))
 
 # Signing surface untouched (hashes recorded 2026-12-27 pre-merge)
 expected = {

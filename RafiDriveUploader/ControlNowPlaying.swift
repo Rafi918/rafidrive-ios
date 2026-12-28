@@ -69,10 +69,16 @@ final class ControlNowPlaying {
         onStop = nil
     }
 
-    func publish(listening: Bool = true) {
+    func publish(listening: Bool = true, status: String? = nil) {
         guard active else { return }
+        let title: String
+        if let status, !status.isEmpty {
+            title = status
+        } else {
+            title = listening ? "يستمع…" : "تحكم — متوقف"
+        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
-            MPMediaItemPropertyTitle: listening ? "تحكم — يسمعك" : "تحكم — متوقف",
+            MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: "RafiDrive",
             MPNowPlayingInfoPropertyIsLiveStream: true,
             MPNowPlayingInfoPropertyPlaybackRate: listening ? 1.0 : 0.0,

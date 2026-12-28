@@ -185,3 +185,67 @@ final class UploadAndNameTests: XCTestCase {
         XCTAssertFalse(manifest.isComplete)
     }
 }
+
+final class ControlProfileTests: XCTestCase {
+    func testVoiceSwitching() {
+        XCTAssertEqual(ControlProfilePolicy.profile(fromVoice: "وضع القيادة"), .driving)
+        XCTAssertEqual(ControlProfilePolicy.profile(fromVoice: "وضع صامت"), .silent)
+        XCTAssertEqual(ControlProfilePolicy.profile(fromVoice: "وضع حذر"), .cautious)
+        XCTAssertNil(ControlProfilePolicy.profile(fromVoice: "افتح يوتيوب"))
+    }
+
+    func testHighRiskAlwaysConfirms() {
+        XCTAssertTrue(ControlProfilePolicy.shouldConfirm(command: "احذف الصور", profile: .driving))
+        XCTAssertTrue(ControlProfilePolicy.shouldConfirm(command: "ادفع لعلي ٥٠٠٠", profile: .silent))
+        XCTAssertFalse(ControlProfilePolicy.shouldCountdown(command: "احذف الصور", profile: .driving))
+    }
+
+    func testMediumRiskCountdownUnlessCautious() {
+        XCTAssertTrue(ControlProfilePolicy.shouldCountdown(command: "دز رسالة لعلي", profile: .driving))
+        XCTAssertTrue(ControlProfilePolicy.shouldCountdown(command: "انشر المنشور", profile: .silent))
+        XCTAssertFalse(ControlProfilePolicy.shouldCountdown(command: "دز رسالة لعلي", profile: .cautious))
+        XCTAssertTrue(ControlProfilePolicy.shouldConfirm(command: "دز رسالة لعلي", profile: .cautious))
+    }
+
+    func testCountdownCancelBeatsProceed() {
+        XCTAssertEqual(CountdownPolicy.decide(cancelled: true, elapsed: 3), .cancelled)
+        XCTAssertEqual(CountdownPolicy.decide(cancelled: false, elapsed: 3), .proceed)
+        XCTAssertNil(CountdownPolicy.decide(cancelled: false, elapsed: 1))
+    }
+
+    func testSpeculativeWarmupDebounce() {
+        var gate = SpeculativeWarmupGate(minimumInterval: 1.5)
+        let now = Date()
+        XCTAssertFalse(gate.shouldFire(partial: "افتح", now: now))
+        XCTAssertTrue(gate.shouldFire(partial: "رتبلي الصور حسب التاريخ", now: now))
+        XCTAssertFalse(gate.shouldFire(partial: "رتبلي الصور حسب التاريخ اليوم", now: now.addingTimeInterval(0.2)))
+        XCTAssertFalse(gate.shouldFire(partial: "الغي", now: now.addingTimeInterval(2)))
+    }
+
+    func testSteerDetectionAndPayload() {
+        XCTAssertEqual(ControlProfilePolicy.steer(from: "تراجع"), .undo)
+        XCTAssertEqual(ControlProfilePolicy.steer(from: "لا، افتح الثاني"), .replace("افتح الثاني"))
+        let body = ControlCommandPayload.body(
+            sessionID: "s", source: "steer", text: "افتح الثاني",
+            commandID: "id-1", steer: true, previousCommand: "افتح الأول")
+        XCTAssertEqual(body["steer"] as? Bool, true)
+        XCTAssertEqual(body["previous_command"] as? String, "افتح الأول")
+        XCTAssertEqual(body["text"] as? String, "افتح الثاني")
+    }
+
+    func testRichResponseDecodesOptionalAndSnakeCase() throws {
+        let empty = try JSONDecoder().decode(ControlRichResponse.self, from: Data("{}".utf8))
+        XCTAssertNil(empty.confidence)
+        XCTAssertNil(empty.suggestedFollowups)
+        let json = """
+        {"confidence":0.82,"screen_digest":"الشاشة الرئيسية","step_count":3,
+         "needs_clarification":true,"suggested_followups":["افتح الثاني","تراجع"]}
+        """.data(using: .utf8)!
+        let rich = try JSONDecoder().decode(ControlRichResponse.self, from: json)
+        XCTAssertEqual(rich.confidence, 0.82)
+        XCTAssertEqual(rich.screenDigest, "الشاشة الرئيسية")
+        XCTAssertEqual(rich.stepCount, 3)
+        XCTAssertEqual(rich.needsClarification, true)
+        XCTAssertEqual(rich.suggestedFollowups, ["افتح الثاني", "تراجع"])
+    }
+}

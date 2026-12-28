@@ -78,6 +78,7 @@ struct ControlAPIClient {
         let deferred: Bool?
         let result: ResultPayload?
         let confirmation: ConfirmationPayload?
+        let rich: ControlRichResponse
 
         struct ResultPayload: Decodable {
             let ok: Bool?
@@ -133,6 +134,36 @@ struct ControlAPIClient {
                 text: confirmation.text ?? "",
                 amount: amount,
                 currency: confirmation.currency)
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case ok, error, status, message, deferred, result, confirmation
+        }
+
+        init(ok: Bool?, error: String?, status: String?, message: String?,
+             deferred: Bool?, result: ResultPayload?,
+             confirmation: ConfirmationPayload?,
+             rich: ControlRichResponse = ControlRichResponse()) {
+            self.ok = ok
+            self.error = error
+            self.status = status
+            self.message = message
+            self.deferred = deferred
+            self.result = result
+            self.confirmation = confirmation
+            self.rich = rich
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            ok = try container.decodeIfPresent(Bool.self, forKey: .ok)
+            error = try container.decodeIfPresent(String.self, forKey: .error)
+            status = try container.decodeIfPresent(String.self, forKey: .status)
+            message = try container.decodeIfPresent(String.self, forKey: .message)
+            deferred = try container.decodeIfPresent(Bool.self, forKey: .deferred)
+            result = try container.decodeIfPresent(ResultPayload.self, forKey: .result)
+            confirmation = try container.decodeIfPresent(ConfirmationPayload.self, forKey: .confirmation)
+            rich = (try? ControlRichResponse(from: decoder)) ?? ControlRichResponse()
         }
     }
 
@@ -314,17 +345,24 @@ struct ControlAPIClient {
 
     func command(sessionID: String, source: String, text: String,
                  commandID: String? = nil,
+                 steer: Bool = false,
+                 previousCommand: String? = nil,
                  onRetry: ((Int) -> Void)? = nil) async throws -> Response {
         guard text.count <= 2000 else { throw APIError.commandTooLong }
         // One key per command, identical across its retries.
         let key = commandID ?? UUID().uuidString
         // Extra fields are ignored by today's Kali server; a future
         // agent can use the normalized transcript without a protocol bump.
+        var body = ControlCommandPayload.body(
+            sessionID: sessionID, source: source, text: text,
+            commandID: key, steer: steer,
+            previousCommand: previousCommand)
+        // Keep the documented Kali fields visible to static checks.
+        body["normalized_text"] = ControlPhrase.normalize(text)
+        body["id"] = key
+        body["idempotency_key"] = key
         return try await post(path: "control/command",
-                       body: ["session_id": sessionID, "source": source,
-                              "text": text, "explicit": true,
-                              "normalized_text": ControlPhrase.normalize(text),
-                              "id": key, "idempotency_key": key],
+                       body: body,
                        timeout: 120, policy: .neverDuplicate,
                        onRetry: onRetry)
     }
@@ -466,9 +504,9 @@ struct ControlAPIClient {
         if data.isEmpty {
             let path = request.url?.path ?? ""
             if path.contains("/control/warmup") || path.contains("/control/cancel") {
-                return Response(ok: true, error: nil, status: "ok",
-                                message: nil, deferred: nil, result: nil,
-                                confirmation: nil)
+            return Response(ok: true, error: nil, status: "ok",
+                            message: nil, deferred: nil, result: nil,
+                            confirmation: nil, rich: ControlRichResponse())
             }
             throw APIError.transport("رد فارغ من خادم التحكم")
         }

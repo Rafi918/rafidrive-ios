@@ -18,7 +18,10 @@ struct ControlView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         header
+                        profilePicker
                         statusPill
+                        countdownBanner
+                        richResultCard
                         transcriptCard
                         levelMeter
                         telemetryRow
@@ -61,6 +64,71 @@ struct ControlView: View {
                     session.warmup(source: "tab")
                 }
             }
+        }
+    }
+
+    private var profilePicker: some View {
+        Picker("الوضع", selection: Binding(
+            get: { session.profile },
+            set: { session.setProfile($0) }
+        )) {
+            ForEach(ControlProfile.allCases, id: \.self) { profile in
+                Text(profile.arabicLabel).tag(profile)
+            }
+        }
+        .pickerStyle(.segmented)
+    }
+
+    @ViewBuilder
+    private var countdownBanner: some View {
+        if let seconds = session.countdownSeconds {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("إرسال خلال \(seconds) ثوانٍ")
+                    .font(.headline)
+                if let preview = session.countdownPreview {
+                    Text(preview).font(.subheadline).foregroundStyle(.secondary)
+                }
+                Button("إلغاء", role: .destructive) {
+                    session.cancelCountdown()
+                    session.stop()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassCard(cornerRadius: 16)
+        }
+    }
+
+    @ViewBuilder
+    private var richResultCard: some View {
+        if session.lastConfidence != nil || session.lastScreenDigest != nil
+            || !session.suggestedFollowups.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                if let confidence = session.lastConfidence {
+                    Text("الثقة \(Int((confidence * 100).rounded()))٪")
+                        .font(.caption.weight(.semibold))
+                }
+                if let digest = session.lastScreenDigest, !digest.isEmpty {
+                    Text(digest)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                if !session.suggestedFollowups.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack {
+                            ForEach(session.suggestedFollowups, id: \.self) { chip in
+                                Button(chip) {
+                                    session.send(command: chip, source: "followup")
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .glassCard(cornerRadius: 16)
         }
     }
 
@@ -383,6 +451,14 @@ struct ControlSettingsView: View {
                         TextField("كلمة الإيقاظ", text: $wakeWord)
                     }
                     Toggle("تأكيد صوتي للأوامر الحساسة", isOn: $voiceConfirm)
+                    Picker("وضع التحكم", selection: Binding(
+                        get: { ControlPrefs.profile },
+                        set: { ControlSession.shared.setProfile($0) }
+                    )) {
+                        ForEach(ControlProfile.allCases, id: \.self) { profile in
+                            Text(profile.arabicLabel).tag(profile)
+                        }
+                    }
                     Picker("عند بدء التحكم", selection: $startBehavior) {
                         Text("فتح التبويب فقط").tag("open")
                         Text("فتح والضغط للتكلم").tag("ptt")

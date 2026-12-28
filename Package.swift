@@ -17,6 +17,8 @@ let package = Package(
                 "UploadVerification.swift",
                 "ControlPhrase.swift",
                 "ControlRouting.swift",
+                "ControlProfile.swift",
+                "ControlRichResponse.swift",
             ]
         ),
         .testTarget(

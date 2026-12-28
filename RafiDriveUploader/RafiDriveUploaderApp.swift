@@ -17,7 +17,10 @@ struct RafiDriveUploaderApp: App {
         WindowGroup {
             Group {
                 if locked {
-                    LockView { locked = false }
+                    LockView {
+                        locked = false
+                        ControlSession.shared.appLocked = false
+                    }
                 } else {
                     TabView(selection: $selectedTab) {
                         ContentView().tag(0)
@@ -80,10 +83,14 @@ struct RafiDriveUploaderApp: App {
                         if AutoBackupStore.biometricLock {
                             locked = true
                             obscured = true
+                            ControlSession.shared.appLocked = true
                             ControlSession.shared.lockInterrupted()
                         }
                     }
-                    if phase == .active { obscured = false }
+                    if phase == .active {
+                        obscured = false
+                        if !locked { ControlSession.shared.appLocked = false }
+                    }
                 }
         }
     }
@@ -93,6 +100,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        ControlFollowUpNotifier.register()
         // Touch the engines early so the background session delegates
         // are registered before iOS delivers pending completion events.
         _ = UploadEngine.shared
@@ -151,6 +159,25 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                                 willPresent notification: UNNotification) async
         -> UNNotificationPresentationOptions {
         [.banner, .sound]
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                didReceive response: UNNotificationResponse) async {
+        guard response.notification.request.content.categoryIdentifier
+                == ControlFollowUpNotifier.categoryID else { return }
+        if response.actionIdentifier == ControlFollowUpNotifier.cancelAction {
+            await MainActor.run { ControlSession.shared.stop() }
+            return
+        }
+        let text: String
+        if let typed = response as? UNTextInputNotificationResponse {
+            text = typed.userText
+        } else {
+            return
+        }
+        await MainActor.run {
+            ControlSession.shared.handleNotificationFollowUp(text)
+        }
     }
 }
 

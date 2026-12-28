@@ -52,4 +52,12 @@ enum ControlPrefs {
         get { defaults.string(forKey: "control.startBehavior") ?? "open" }
         set { defaults.set(newValue, forKey: "control.startBehavior") }
     }
+
+    static var profile: ControlProfile {
+        get {
+            ControlProfile(rawValue: defaults.string(forKey: "control.profile") ?? "")
+                ?? .driving
+        }
+        set { defaults.set(newValue.rawValue, forKey: "control.profile") }
+    }
 }
