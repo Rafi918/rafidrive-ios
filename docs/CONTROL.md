@@ -127,3 +127,4 @@ inspected line by line before adoption.
 <!-- ci retrigger 2026-12-28: runner capacity failure -->
 
 <!-- ci retrigger 2026-12-28 runner capacity -->
+<!-- ci retrigger 2 2026-12-28 -->
