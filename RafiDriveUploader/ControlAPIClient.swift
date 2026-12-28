@@ -312,12 +312,48 @@ struct ControlAPIClient {
         guard text.count <= 2000 else { throw APIError.commandTooLong }
         // One key per command, identical across its retries.
         let key = UUID().uuidString
+        // Extra fields are ignored by today's Kali server; a future
+        // agent can use the normalized transcript without a protocol bump.
         return try await post(path: "control/command",
                        body: ["session_id": sessionID, "source": source,
                               "text": text, "explicit": true,
+                              "normalized_text": ControlPhrase.normalize(text),
                               "id": key, "idempotency_key": key],
                        timeout: 120, policy: .neverDuplicate,
                        onRetry: onRetry)
+    }
+
+    /// Optional keep-alive. Old servers that only know `/control/warmup`
+    /// still work: a 404 here falls back to warmup at the session layer.
+    func health() async -> Bool {
+        guard ControlKeychain.isConfigured,
+              let base = ControlKeychain.baseURL,
+              ControlEndpointValidator.isValidBaseURL(base),
+              let token = ControlKeychain.token else { return false }
+        let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
+        guard let url = URL(string: "\(trimmed)/control/health") else { return false }
+        var request = URLRequest(url: url, timeoutInterval: 6)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (_, response) = try await session.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            return (200..<300).contains(code)
+        } catch {
+            return false
+        }
+    }
+
+    /// Optional mid-flight cancel. Ignored when the server has no
+    /// `/control/cancel` — local Task cancellation still happens.
+    func cancelRemote(sessionID: String, commandID: String?) async {
+        guard ControlKeychain.isConfigured,
+              let base = ControlKeychain.baseURL,
+              ControlEndpointValidator.isValidBaseURL(base) else { return }
+        var body: [String: Any] = ["session_id": sessionID]
+        if let commandID { body["id"] = commandID }
+        _ = try? await post(path: "control/cancel", body: body,
+                            timeout: 8, policy: .idempotent, onRetry: nil)
     }
 
     func confirm(sessionID: String, confirmationID: String,

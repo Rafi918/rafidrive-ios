@@ -20,6 +20,8 @@ struct ControlView: View {
                         header
                         statusPill
                         transcriptCard
+                        levelMeter
+                        telemetryRow
                         micButton
                         continuousButton
                         typedRow
@@ -66,7 +68,7 @@ struct ControlView: View {
             Text("تحكم")
                 .font(.largeTitle.bold())
                 .foregroundStyle(LinearGradient.rafiGradient)
-            Text("اضغط وكلّم، أو فعّل الوضع المستمر وضل احجي")
+            Text("احجي طبيعي — المحلي ينفّذ فوراً، والباقي يروح للخادم")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
@@ -83,7 +85,8 @@ struct ControlView: View {
                 .font(.footnote.weight(.semibold))
                 .lineLimit(2)
             Spacer()
-            if session.state.isBusy {
+            if session.state.isBusy || session.continuousActive
+                || session.awaitingVoiceConfirm {
                 Button("إيقاف", role: .destructive) {
                     if session.continuousActive {
                         session.stopContinuous(speech: speech)
@@ -142,6 +145,46 @@ struct ControlView: View {
         .padding(16)
         .frame(minHeight: 76, alignment: .topLeading)
         .glassCard(cornerRadius: 20)
+    }
+
+    private var levelMeter: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.rafiViolet.opacity(0.15))
+                Capsule()
+                    .fill(LinearGradient.rafiGradient)
+                    .frame(width: max(8, geo.size.width * CGFloat(speech.inputLevel)))
+            }
+        }
+        .frame(height: 8)
+        .opacity(speech.isListening ? 1 : 0.35)
+        .accessibilityLabel("مستوى الصوت")
+    }
+
+    private var telemetryRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(session.connectionLabel)
+                Spacer()
+                if let total = session.lastLatencyMs {
+                    Text("\(total) م.ث")
+                        .monospacedDigit()
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            if let stt = session.lastSTTMs, let net = session.lastNetworkMs {
+                Text("تعرّف \(stt) · شبكة \(net)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            if session.awaitingVoiceConfirm {
+                Text("بانتظار أكّد أو لا")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(.horizontal, 4)
     }
 
     /// Push-to-talk: press and hold, release to send.
@@ -251,8 +294,18 @@ struct ControlView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
+                        HStack(spacing: 8) {
+                            Text(entry.source == "local" ? "محلي" : "خادم")
+                            if let ms = entry.latencyMs {
+                                Text("\(ms) م.ث").monospacedDigit()
+                            }
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
                     }
                     Spacer()
+                    Button("إعادة") { session.replay(entry) }
+                        .font(.caption.weight(.semibold))
                     Text(entry.date, style: .time)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.tertiary)
@@ -277,6 +330,16 @@ struct ControlSettingsView: View {
     @State private var routeStatus = ""
     @State private var saveError = ""
     @State private var pairing = false
+    @State private var localRouter = ControlPrefs.localRouterEnabled
+    @State private var ttsEnabled = ControlPrefs.ttsEnabled
+    @State private var wakeWordEnabled = ControlPrefs.wakeWordEnabled
+    @State private var wakeWord = ControlPrefs.wakeWord
+    @State private var silenceTimeout = ControlPrefs.silenceTimeout
+    @State private var voiceConfirm = ControlPrefs.voiceConfirmEnabled
+    @State private var macros = ControlMacroStore.load()
+    @State private var macroPhrase = ""
+    @State private var macroPayload = ""
+    @State private var macroKind: ControlMacro.Kind = .shortcut
 
     private var hasToken: Bool { !(ControlKeychain.token ?? "").isEmpty }
     private var hasGroqKey: Bool { !(ControlKeychain.groqKey ?? "").isEmpty }
@@ -296,6 +359,50 @@ struct ControlSettingsView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .environment(\.layoutDirection, .leftToRight)
+                }
+                Section("الصوت والسرعة") {
+                    Toggle("تنفيذ محلي فوري", isOn: $localRouter)
+                    Toggle("رد صوتي عربي", isOn: $ttsEnabled)
+                    Toggle("كلمة إيقاظ", isOn: $wakeWordEnabled)
+                    if wakeWordEnabled {
+                        TextField("كلمة الإيقاظ", text: $wakeWord)
+                    }
+                    Toggle("تأكيد صوتي للأوامر الحساسة", isOn: $voiceConfirm)
+                    VStack(alignment: .leading) {
+                        Text("سكوت نهاية الجملة: \(String(format: "%.1f", silenceTimeout)) ث")
+                            .font(.footnote)
+                        Slider(value: $silenceTimeout, in: 0.6...2.0, step: 0.1)
+                    }
+                }
+                Section("اختصارات صوتية") {
+                    ForEach(macros) { macro in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(macro.phrase).font(.subheadline.weight(.semibold))
+                            Text("\(macro.kind.rawValue) · \(macro.payload)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .onDelete { offsets in
+                        macros.remove(atOffsets: offsets)
+                    }
+                    TextField("العبارة", text: $macroPhrase)
+                    TextField("الاختصار أو الرابط أو أمر الخادم", text: $macroPayload)
+                        .environment(\.layoutDirection, .leftToRight)
+                    Picker("النوع", selection: $macroKind) {
+                        Text("اختصار").tag(ControlMacro.Kind.shortcut)
+                        Text("رابط").tag(ControlMacro.Kind.url)
+                        Text("خادم").tag(ControlMacro.Kind.server)
+                    }
+                    Button("إضافة") {
+                        let phrase = macroPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let payload = macroPayload.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !phrase.isEmpty, !payload.isEmpty else { return }
+                        macros.insert(ControlMacro(phrase: phrase, kind: macroKind,
+                                                   payload: payload), at: 0)
+                        macroPhrase = ""
+                        macroPayload = ""
+                    }
                 }
                 Section {
                     Toggle("تجريبي: تحكم من الهاتف نفسه", isOn: $experimental)
@@ -395,6 +502,13 @@ struct ControlSettingsView: View {
     }
 
     private func finishSave() {
+        ControlPrefs.localRouterEnabled = localRouter
+        ControlPrefs.ttsEnabled = ttsEnabled
+        ControlPrefs.wakeWordEnabled = wakeWordEnabled
+        ControlPrefs.wakeWord = wakeWord
+        ControlPrefs.silenceTimeout = silenceTimeout
+        ControlPrefs.voiceConfirmEnabled = voiceConfirm
+        ControlMacroStore.save(macros)
         let cleanGroq = groqKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanGroq.isEmpty { ControlKeychain.groqKey = cleanGroq }
         UserDefaults.standard.set(
@@ -427,8 +541,10 @@ struct ControlHelpView: View {
                     Group {
                         Text("وضع مستمر: احجي وينفّذ")
                             .font(.headline)
-                        Text("فعّله واحجي أمراً أمراً، واصبر لحظة بين أمر وأمر — ينفّذ ويرجع يسمعك وحده.")
+                        Text("فعّله واحجي عراقي أو فصيح أو مخلوط إنكليزي — يفهم واتساب ويوتيوب والاتصال والبحث.")
+                        Text("الأمر المحلي ينفّذ فوراً. أي جملة مو واضحة أو مركّبة تروح للخادم حتى الذكاء الاصطناعي يكملها.")
                         Text("گول «كافي» أو «خلص» أو «انتهى» للإيقاف، ويوقف وحده بعد ٣٠ ثانية سكوت.")
+                        Text("الأوامر الحساسة تطلب «أكّد» أو «لا». «الغي» يقطع الأمر وهو شغّال.")
                         Text("إذا انقطع الاتصال قبل ما يوصل الأمر يعيد المحاولة وحده؛ وإذا يمكن الأمر تنفّذ يگلك تأكد وما يعيده.")
                     }
                     Group {

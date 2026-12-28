@@ -279,6 +279,11 @@ struct ControlHistoryEntry: Identifiable, Codable, Equatable {
     let command: String
     let outcome: String
     let succeeded: Bool
+    /// Optional so history written before the Skydive pass still decodes.
+    var latencyMs: Int? = nil
+    var source: String? = nil
+    var sttMs: Int? = nil
+    var networkMs: Int? = nil
 }
 
 /// Command history, capped and local-only (UserDefaults JSON).

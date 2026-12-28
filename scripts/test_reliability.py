@@ -327,5 +327,173 @@ class BackupAndRetryTests(unittest.TestCase):
         self.assertFalse(command_retryable("drop-after-send"))
 
 
+# --- Skydive voice understanding mirrors ---------------------------------
+
+APP_ALIASES = {
+    "واتساب": "واتساب", "وتساب": "واتساب", "واتس": "واتساب", "whatsapp": "واتساب",
+    "يوتيوب": "يوتيوب", "يوتوب": "يوتيوب", "youtube": "يوتيوب",
+    "انستا": "انستغرام", "instagram": "انستغرام",
+    "تليكرام": "تليكرام", "تلغرام": "تليكرام", "telegram": "تليكرام",
+    "تيكتوك": "تيكتوك", "tiktok": "تيكتوك",
+    "سفاري": "سفاري", "safari": "سفاري",
+    "خرائط": "خرائط", "مابس": "خرائط", "maps": "خرائط",
+    "اعدادات": "اعدادات", "settings": "اعدادات",
+}
+VERB_ALIASES = {
+    "افتحلي": "افتح", "شغل": "افتح", "شغلي": "افتح", "open": "افتح",
+    "خابر": "اتصل", "دك": "اتصل", "call": "اتصل",
+    "دز": "رساله", "ابعث": "رساله", "راسل": "رساله",
+    "دور": "ابحث", "دورلي": "ابحث", "search": "ابحث",
+}
+FILLERS = {"بالله", "هسه", "عفيه", "ممكن", "اريدك", "يا", "please"}
+
+
+def fold_arabic(text: str) -> str:
+    table = str.maketrans({
+        "أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا",
+        "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي",
+        "گ": "ك", "چ": "ج",
+        "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
+        "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
+    })
+    return text.translate(table)
+
+
+def normalize_phrase(raw: str) -> str:
+    cleaned = []
+    for ch in fold_arabic(raw):
+        code = ord(ch)
+        if 0x064B <= code <= 0x0652 or code == 0x0640:
+            continue
+        cleaned.append(ch)
+    tokens = []
+    current = []
+    for ch in "".join(cleaned):
+        if ch.isalnum() or ("\u0600" <= ch <= "\u06FF"):
+            current.append(ch)
+        elif current:
+            tokens.append("".join(current).lower())
+            current = []
+    if current:
+        tokens.append("".join(current).lower())
+    mapped = []
+    for token in tokens:
+        if token in APP_ALIASES:
+            mapped.append(APP_ALIASES[token])
+        elif token in VERB_ALIASES:
+            mapped.append(VERB_ALIASES[token])
+        elif token.startswith("ال") and token[2:] in APP_ALIASES:
+            mapped.append(APP_ALIASES[token[2:]])
+        else:
+            mapped.append(token)
+    return " ".join(mapped)
+
+
+def strip_fillers(normalized: str) -> str:
+    return " ".join(t for t in normalized.split() if t not in FILLERS)
+
+
+def is_compound(raw: str) -> bool:
+    text = " " + normalize_phrase(raw) + " "
+    if any(m in text for m in [" وبعدين ", " ثم ", " وبعدها ", " بعدين ", " then "]):
+        return True
+    parts = text.split(" و ")
+    if len(parts) < 2:
+        return False
+    verbs = ["افتح", "اتصل", "رساله", "ابحث"]
+    return sum(1 for part in parts if any(v in part for v in verbs)) >= 2
+
+
+def local_intent(raw: str) -> str | None:
+    """High-confidence Tier-0 only. None means pass through to Kali."""
+    if is_compound(raw):
+        return None
+    text = strip_fillers(normalize_phrase(raw))
+    if text in {"افتح واتساب", "واتساب", "افتح يوتيوب", "يوتيوب",
+                "افتح خرائط", "خرائط", "افتح سفاري", "سفاري",
+                "افتح اعدادات", "اعدادات"}:
+        return "local-open"
+    if text.startswith("اتصل ") and sum(ch.isdigit() for ch in text) >= 7:
+        return "local-call"
+    if text.startswith("ابحث ") and len(text) > 7:
+        return "local-search"
+    return None
+
+
+def fuzzy_macro(utterance: str, phrases: list[str]) -> str | None:
+    needle = strip_fillers(normalize_phrase(utterance))
+    for phrase in phrases:
+        if normalize_phrase(phrase) == needle:
+            return phrase
+    for phrase in phrases:
+        target = normalize_phrase(phrase)
+        if len(target) >= 4 and len(needle) >= 4:
+            # cheap distance: exact or one substitution/insert
+            if abs(len(target) - len(needle)) <= 1 and (
+                target == needle or target[:-1] == needle or needle[:-1] == target
+                or sum(a != b for a, b in zip(target, needle)) <= 1
+            ):
+                return phrase
+    return None
+
+
+def strip_wake(raw: str, wake: str = "رافي") -> str | None:
+    text = normalize_phrase(raw)
+    wake_n = normalize_phrase(wake)
+    if text == wake_n or text == f"يا {wake_n}":
+        return ""
+    if text.startswith(wake_n + " "):
+        return text[len(wake_n) + 1 :]
+    if text.startswith(f"يا {wake_n} "):
+        return text[len(wake_n) + 4 :]
+    return None
+
+
+class DialectNormalizeTests(unittest.TestCase):
+    def test_alef_teh_digits(self) -> None:
+        self.assertEqual(normalize_phrase("إفْتَح الإعدادات"), "افتح اعدادات")
+        self.assertEqual(normalize_phrase("افتح الإعدادات"), "افتح اعدادات")
+        self.assertEqual(normalize_phrase("اتصل ٠٧٧٠١٢٣٤٥٦٧"), "اتصل 07701234567")
+
+    def test_iraqi_fillers_and_verbs(self) -> None:
+        self.assertEqual(
+            strip_fillers(normalize_phrase("بالله افتحلي يوتيوب هسه")),
+            "افتح يوتيوب",
+        )
+        self.assertEqual(normalize_phrase("خابر 07701234567"), "اتصل 07701234567")
+        self.assertEqual(normalize_phrase("دورلي مطاعم"), "ابحث مطاعم")
+
+    def test_mixed_app_names(self) -> None:
+        self.assertEqual(normalize_phrase("افتح WhatsApp"), "افتح واتساب")
+        self.assertEqual(normalize_phrase("شغل يوتوب"), "افتح يوتيوب")
+        self.assertEqual(normalize_phrase("open Instagram"), "افتح انستغرام")
+
+
+class LocalPassThroughTests(unittest.TestCase):
+    def test_high_confidence_local(self) -> None:
+        self.assertEqual(local_intent("افتح واتساب"), "local-open")
+        self.assertEqual(local_intent("خابر 07701234567"), "local-call")
+
+    def test_open_ended_goes_to_server(self) -> None:
+        self.assertIsNone(local_intent("رتبلي الصور حسب التاريخ"))
+        self.assertIsNone(local_intent("شنو الطقس باجر"))
+        self.assertIsNone(local_intent("افتح يوتيوب وبعدين دز رسالة"))
+
+    def test_compound_not_half_executed(self) -> None:
+        self.assertTrue(is_compound("افتح يوتيوب ثم افتح واتساب"))
+        self.assertIsNone(local_intent("افتح يوتيوب وافتح واتساب"))
+
+
+class WakeAndMacroTests(unittest.TestCase):
+    def test_wake_word_strips_prefix(self) -> None:
+        self.assertEqual(strip_wake("يا رافي افتح يوتيوب"), "افتح يوتيوب")
+        self.assertEqual(strip_wake("رافي"), "")
+        self.assertIsNone(strip_wake("افتح يوتيوب"))
+
+    def test_fuzzy_macro(self) -> None:
+        self.assertEqual(fuzzy_macro("وضع السياره", ["وضع السيارة"]), "وضع السيارة")
+        self.assertIsNone(fuzzy_macro("شي ثاني", ["وضع السيارة"]))
+
+
 if __name__ == "__main__":
     unittest.main()
