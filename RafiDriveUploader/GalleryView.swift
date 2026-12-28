@@ -724,14 +724,17 @@ struct GalleryDetailView: View {
             player = AVPlayer(playerItem: item)
             player?.play()
             // Surface failure instead of a silent black screen.
+            let watching = file.id
             for _ in 0..<40 {
+                try Task.checkCancellation()
+                guard selected?.id == watching else { return }
                 if item.status == .failed {
                     playerFailed = true
                     errorText = "ما اشتغل الفيديو، حاول ثانية"
                     return
                 }
                 if item.status == .readyToPlay { return }
-                try? await Task.sleep(for: .milliseconds(500))
+                try await Task.sleep(for: .milliseconds(500))
             }
             if item.status != .readyToPlay {
                 playerFailed = true

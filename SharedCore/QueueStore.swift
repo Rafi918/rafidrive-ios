@@ -35,9 +35,15 @@ enum QueueStore {
     /// our last load/save are kept instead of being overwritten.
     @discardableResult
     static func save(_ items: [UploadItem]) -> [UploadItem] {
+        (try? saveThrowing(items)) ?? items
+    }
+
+    @discardableResult
+    static func saveThrowing(_ items: [UploadItem]) throws -> [UploadItem] {
         guard let url = fileURL else { return items }
         var merged = items
         var coordinationError: NSError?
+        var writeError: Error?
         NSFileCoordinator().coordinate(writingItemAt: url, options: .forReplacing,
                                        error: &coordinationError) { coordinatedURL in
             let disk = decodeQueue(at: coordinatedURL)
@@ -45,9 +51,15 @@ enum QueueStore {
             let known = knownIDs
             stateLock.unlock()
             merged = merge(disk: disk, incoming: items, knownIDs: known)
-            guard let data = try? JSONEncoder().encode(merged) else { return }
-            try? data.write(to: coordinatedURL, options: .atomic)
+            do {
+                let data = try JSONEncoder().encode(merged)
+                try data.write(to: coordinatedURL, options: .atomic)
+            } catch {
+                writeError = error
+            }
         }
+        if let coordinationError { throw coordinationError }
+        if let writeError { throw writeError }
         remember(ids: merged.map(\.id), replacing: true)
         return merged
     }
@@ -85,8 +97,8 @@ enum QueueStore {
         // share provider): keep only the final component so the copy
         // can never land outside the Inbox.
         let leaf = (originalName as NSString).lastPathComponent
-        let safeName = leaf.isEmpty || leaf == "." || leaf == ".."
-            ? "file" : leaf
+        let safeName = FileNameSafety.sanitizedDownloadName(
+            leaf.isEmpty || leaf == "." || leaf == ".." ? "file" : leaf)
         let storedName = "\(UUID().uuidString)-\(safeName)"
         let destination = inbox.appendingPathComponent(storedName)
 
@@ -122,10 +134,14 @@ enum QueueStore {
         // recovery instead of returning [] and letting the next save
         // silently overwrite every queued upload.
         if !data.isEmpty {
+            // Move after the coordinated read returns so a reader
+            // never relocates the live queue file mid-coordination.
             let stamp = Int(Date().timeIntervalSince1970)
             let backup = url.deletingLastPathComponent()
                 .appendingPathComponent("queue-corrupt-\(stamp).json")
-            try? FileManager.default.moveItem(at: url, to: backup)
+            DispatchQueue.global(qos: .utility).async {
+                try? FileManager.default.moveItem(at: url, to: backup)
+            }
         }
         return []
     }

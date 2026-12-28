@@ -36,8 +36,8 @@ def is_confirmed(
     item_folder: str,
     item_size: int,
 ) -> bool:
-    if hash_value is not None and exists_on_server:
-        return True
+    if hash_value:
+        return exists_on_server
     for name, folder, size, verified in files:
         if (
             verified
@@ -141,6 +141,18 @@ class VerificationTests(unittest.TestCase):
             )
         )
 
+    def test_hash_mismatch_cannot_fall_back_to_name_and_size(self) -> None:
+        self.assertFalse(
+            is_confirmed(
+                hash_value="abc",
+                exists_on_server=False,
+                files=[("photo.jpg", "cam", 12, True)],
+                item_name="photo.jpg",
+                item_folder="cam",
+                item_size=12,
+            )
+        )
+
 
 class BackupAssetTests(unittest.TestCase):
     def test_retries_pending_asset_removed_from_queue(self) -> None:
@@ -203,28 +215,40 @@ def is_stop_command(raw: str) -> bool:
     return " ".join(tokens) in STOP_WORDS
 
 
-def is_private_host(host: str) -> bool:
-    host = host.lower()
-    if host == "localhost" or host.endswith(".local"):
+def is_private_host(host: str, allow_link_local: bool = False) -> bool:
+    import ipaddress
+
+    host = host.lower().strip("[]")
+    if host == "localhost":
         return True
-    if ":" in host:
-        return host == "::1" or host.startswith("fe80:") or host.startswith("fc") or host.startswith("fd")
-    parts = host.split(".")
-    if len(parts) != 4:
-        return False
     try:
-        nums = [int(p) for p in parts]
+        addr = ipaddress.ip_address(host)
     except ValueError:
+        parts = host.split(".")
+        if any(p.isdigit() for p in parts) and not all(p.isdigit() for p in parts):
+            return False
         return False
-    if any(n < 0 or n > 255 for n in nums):
+    if isinstance(addr, ipaddress.IPv4Address):
+        packed = int(addr)
+        if packed & 0xFF000000 == 0x7F000000:
+            return True
+        if packed & 0xFF000000 == 0x0A000000:
+            return True
+        if packed & 0xFFF00000 == 0xAC100000:
+            return True
+        if packed & 0xFFFF0000 == 0xC0A80000:
+            return True
+        if packed & 0xFFC00000 == 0x64400000:
+            return True
+        if packed & 0xFFFF0000 == 0xA9FE0000:
+            return allow_link_local
         return False
-    a, b = nums[0], nums[1]
-    if a in (127, 10) or (a, b) == (192, 168) or (a, b) == (169, 254):
+    if addr.is_loopback:
         return True
-    if a == 172 and 16 <= b <= 31:
+    if addr.is_private:
         return True
-    if a == 100 and 64 <= b <= 127:
-        return True
+    if addr.is_link_local:
+        return allow_link_local
     return False
 
 
@@ -240,9 +264,24 @@ def is_allowed_http_url(raw: str) -> bool:
     return is_private_host(parsed.hostname)
 
 
+def ascii_digits(raw: str) -> str:
+    out = []
+    for ch in raw:
+        code = ord(ch)
+        if 0x30 <= code <= 0x39:
+            out.append(ch)
+        elif 0x0660 <= code <= 0x0669:
+            out.append(chr(0x30 + (code - 0x0660)))
+        elif 0x06F0 <= code <= 0x06F9:
+            out.append(chr(0x30 + (code - 0x06F0)))
+        else:
+            return ""
+    return "".join(out)
+
+
 def is_valid_pairing_code(raw: str) -> bool:
-    trimmed = raw.strip()
-    return len(trimmed) == 6 and trimmed.isdigit()
+    digits = ascii_digits(raw.strip())
+    return len(digits) == 6 and digits.isascii() and digits.isdigit()
 
 
 def sanitized_download_name(name: str) -> str:
@@ -297,13 +336,18 @@ class EndpointValidatorTests(unittest.TestCase):
     def test_ipv6_loopback(self) -> None:
         self.assertTrue(is_private_host("::1"))
         self.assertFalse(is_private_host("fcbarcelona.com"))
+        self.assertFalse(is_private_host("192.168.0.1.evil.com"))
+        self.assertFalse(is_private_host("kali.local"))
+        self.assertFalse(is_allowed_http_url("http://192.168.0.1.evil.com"))
 
 
 class PairingAndDownloadTests(unittest.TestCase):
     def test_pairing_code(self) -> None:
         self.assertTrue(is_valid_pairing_code("123456"))
+        self.assertTrue(is_valid_pairing_code("١٢٣٤٥٦"))
         self.assertFalse(is_valid_pairing_code("12345"))
         self.assertFalse(is_valid_pairing_code("12 456"))
+        self.assertFalse(is_valid_pairing_code("12345a"))
 
     def test_download_name_cannot_escape(self) -> None:
         self.assertEqual(sanitized_download_name(".."), "ملف")
@@ -340,7 +384,7 @@ APP_ALIASES = {
     "اعدادات": "اعدادات", "settings": "اعدادات",
 }
 VERB_ALIASES = {
-    "افتحلي": "افتح", "شغل": "افتح", "شغلي": "افتح", "open": "افتح",
+    "افتحلي": "افتح", "شغل": "شغل", "شغلي": "شغل", "open": "افتح",
     "خابر": "اتصل", "دك": "اتصل", "call": "اتصل",
     "دز": "رساله", "ابعث": "رساله", "راسل": "رساله",
     "دور": "ابحث", "دورلي": "ابحث", "search": "ابحث",
@@ -393,15 +437,28 @@ def strip_fillers(normalized: str) -> str:
     return " ".join(t for t in normalized.split() if t not in FILLERS)
 
 
+ACTION_VERBS = {"افتح", "اتصل", "رساله", "ابحث", "شغل", "انسخ", "احذف", "ادفع"}
+
+
 def is_compound(raw: str) -> bool:
     text = " " + normalize_phrase(raw) + " "
-    if any(m in text for m in [" وبعدين ", " ثم ", " وبعدها ", " بعدين ", " then "]):
+    markers = [" ومن بعدها ", " بعد ما تخلص ", " وبعدين ", " وبعدها ",
+               " بعدين ", " عقبها ", " وراها ", " ثم ", " then "]
+    if any(m in text for m in markers):
         return True
-    parts = text.split(" و ")
-    if len(parts) < 2:
-        return False
-    verbs = ["افتح", "اتصل", "رساله", "ابحث"]
-    return sum(1 for part in parts if any(v in part for v in verbs)) >= 2
+    tokens = normalize_phrase(raw).split()
+    verbs = 0
+    for i, token in enumerate(tokens):
+        bare = token[1:] if token.startswith("و") and len(token) > 2 else token
+        if bare in ACTION_VERBS:
+            verbs += 1
+            if verbs >= 2:
+                return True
+        if token == "و" and i + 1 < len(tokens) and tokens[i + 1] in ACTION_VERBS:
+            verbs += 1
+            if verbs >= 2:
+                return True
+    return False
 
 
 def local_intent(raw: str) -> str | None:
@@ -409,9 +466,9 @@ def local_intent(raw: str) -> str | None:
     if is_compound(raw):
         return None
     text = strip_fillers(normalize_phrase(raw))
-    if text in {"افتح واتساب", "واتساب", "افتح يوتيوب", "يوتيوب",
-                "افتح خرائط", "خرائط", "افتح سفاري", "سفاري",
-                "افتح اعدادات", "اعدادات"}:
+    if text in {"افتح واتساب", "افتح يوتيوب",
+                "افتح خرائط", "افتح سفاري",
+                "افتح اعدادات"}:
         return "local-open"
     if text.startswith("اتصل ") and sum(ch.isdigit() for ch in text) >= 7:
         return "local-call"
@@ -465,7 +522,7 @@ class DialectNormalizeTests(unittest.TestCase):
 
     def test_mixed_app_names(self) -> None:
         self.assertEqual(normalize_phrase("افتح WhatsApp"), "افتح واتساب")
-        self.assertEqual(normalize_phrase("شغل يوتوب"), "افتح يوتيوب")
+        self.assertEqual(normalize_phrase("شغل يوتوب"), "شغل يوتيوب")
         self.assertEqual(normalize_phrase("open Instagram"), "افتح انستغرام")
 
 
@@ -482,6 +539,10 @@ class LocalPassThroughTests(unittest.TestCase):
     def test_compound_not_half_executed(self) -> None:
         self.assertTrue(is_compound("افتح يوتيوب ثم افتح واتساب"))
         self.assertIsNone(local_intent("افتح يوتيوب وافتح واتساب"))
+        self.assertTrue(is_compound("افتح يوتيوب وافتح واتساب"))
+        self.assertTrue(is_compound("خابر 07701234567 وافتح يوتيوب"))
+        self.assertIsNone(local_intent("اقرأ آخر إيميل"))
+        self.assertIsNone(local_intent("لا تفتح هذا الرابط https://example.com"))
 
 
 class WakeAndMacroTests(unittest.TestCase):

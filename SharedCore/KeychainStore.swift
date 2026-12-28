@@ -34,6 +34,35 @@ enum KeychainStore {
         return true
     }
 
+    /// Stable identity for cache / registry namespacing. Changes when
+    /// the configured origin or token changes.
+    static var serverIdentity: String {
+        let origin = EndpointValidator.originIdentity(serverURL ?? "") ?? "unconfigured"
+        let token = appToken ?? ""
+        let suffix = token.isEmpty ? "none" : String(token.suffix(8))
+        return origin + "|" + suffix
+    }
+
+    /// Write URL + token together. A blank token is accepted only when
+    /// the origin is unchanged; a new origin requires an explicit token.
+    @discardableResult
+    static func saveCredentials(url: String, token: String?) -> Bool {
+        let normalized = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previous = serverURL ?? ""
+        let originChanged = !previous.isEmpty
+            && !EndpointValidator.originsMatch(previous, normalized)
+        if originChanged {
+            guard let token, !token.isEmpty else { return false }
+        }
+        serverURL = normalized
+        if let token, !token.isEmpty { appToken = token }
+        guard let storedURL = serverURL, storedURL == normalized else { return false }
+        if let token, !token.isEmpty {
+            return appToken == token
+        }
+        return !(appToken ?? "").isEmpty
+    }
+
     static func clearAll() {
         for key in [Key.serverURL, .appToken, .folder] { write(key, nil) }
     }

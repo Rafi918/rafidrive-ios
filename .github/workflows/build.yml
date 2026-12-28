@@ -45,6 +45,8 @@ jobs:
         run: python3 scripts/test_reliability.py
       - name: Control static checks
         run: python3 scripts/check_control.py
+      - name: Run production Swift logic tests
+        run: swift test --package-path RafiDriveCore
       - name: Generate Xcode project
         run: |
           set -euo pipefail
@@ -54,7 +56,7 @@ jobs:
         run: |
           set -euo pipefail
           PROJECT="$(ls -d *.xcodeproj | head -n 1)"
-          SCHEME="$(xcodebuild -list -json -project "$PROJECT" | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d.get("project",{}).get("schemes",[]); print(s[0] if s else "")')"
+          SCHEME="RafiDriveUploader"
           echo "Project=$PROJECT Scheme=$SCHEME"
           mkdir -p build
           xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -archivePath build/RafiDrive.xcarchive -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGNING_IDENTITY="" DEVELOPMENT_TEAM="" | tee build/xcodebuild.log

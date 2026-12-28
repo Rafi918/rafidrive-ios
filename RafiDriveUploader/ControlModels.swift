@@ -27,39 +27,11 @@ enum ControlFeatureFlag {
 /// https anywhere, http only to loopback/LAN/tailnet addresses.
 enum ControlEndpointValidator {
     static func isValidBaseURL(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 512,
-              let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              let host = url.host?.lowercased(), !host.isEmpty,
-              url.user == nil, url.password == nil,
-              url.query == nil, url.fragment == nil else { return false }
-        if scheme == "https" { return true }
-        guard scheme == "http" else { return false }
-        return isPrivateHost(host)
+        EndpointValidator.isValidBaseURL(raw)
     }
 
     static func isPrivateHost(_ host: String) -> Bool {
-        if host == "localhost" || host.hasSuffix(".local") { return true }
-        // IPv6 only when the host actually looks like an address.
-        // `hasPrefix("fc")` used to treat hostnames such as
-        // fcbarcelona.com as unique-local and allow cleartext HTTP.
-        if host.contains(":") {
-            if host == "::1" || host.hasPrefix("fe80:") ||
-                host.hasPrefix("fc") || host.hasPrefix("fd") {
-                return true
-            }
-            return false
-        }
-        let parts = host.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) })
-        else { return false }
-        switch (parts[0], parts[1]) {
-        case (127, _), (10, _), (192, 168), (169, 254): return true
-        case (172, 16...31): return true
-        case (100, 64...127): return true  // tailnet CGNAT
-        default: return false
-        }
+        EndpointValidator.isPrivateHost(host)
     }
 
     static func isValidToken(_ raw: String) -> Bool {
@@ -71,7 +43,20 @@ enum ControlEndpointValidator {
 
     static func isValidPairingCode(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.count == 6 && trimmed.allSatisfy(\.isNumber)
+        let digits = ControlPhrase.asciiDigits(trimmed)
+        guard digits.count == 6, digits.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return false
+        }
+        return trimmed.unicodeScalars.allSatisfy { scalar in
+            (0x30...0x39).contains(scalar.value)
+                || (0x0660...0x0669).contains(scalar.value)
+                || (0x06F0...0x06F9).contains(scalar.value)
+        }
+    }
+
+    static func normalizedPairingCode(_ raw: String) -> String? {
+        let digits = ControlPhrase.asciiDigits(raw)
+        return isValidPairingCode(raw) ? digits : nil
     }
 }
 
@@ -89,16 +74,81 @@ enum ControlKeychain {
         case history = "controlHistory"
     }
 
+    private struct CredentialRecord: Codable {
+        var version: Int
+        var origin: String
+        var token: String
+    }
+
     static var baseURL: String? {
-        get { read(.baseURL) }
-        set { write(.baseURL, newValue) }
+        get { loadRecord()?.origin ?? read(.baseURL) }
+        set {
+            if let newValue, let token = token {
+                _ = saveCredentials(url: newValue, token: token)
+            } else {
+                write(.baseURL, newValue)
+            }
+        }
     }
 
     /// Scoped token: warmup/command/confirm only, rate-limited
     /// server-side. Never the upload token, never a master key.
     static var token: String? {
-        get { read(.token) }
-        set { write(.token, newValue) }
+        get { loadRecord()?.token ?? read(.token) }
+        set {
+            if let newValue, let url = baseURL {
+                _ = saveCredentials(url: url, token: newValue)
+            } else {
+                write(.token, newValue)
+            }
+        }
+    }
+
+    /// Persist endpoint identity and token as one versioned record.
+    /// Changing origin with a blank token is refused.
+    @discardableResult
+    static func saveCredentials(url: String, token: String?) -> Bool {
+        let origin = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidBoundURL(origin) else { return false }
+        let previous = loadRecord() ?? {
+            guard let oldURL = read(.baseURL), let oldToken = read(.token) else { return nil }
+            return CredentialRecord(version: 1, origin: oldURL, token: oldToken)
+        }()
+        let originChanged = previous.map {
+            !EndpointValidator.originsMatch($0.origin, origin)
+        } ?? false
+        let resolvedToken: String
+        if let token, !token.isEmpty {
+            resolvedToken = token
+        } else if originChanged {
+            return false
+        } else if let previous {
+            resolvedToken = previous.token
+        } else {
+            return false
+        }
+        guard ControlEndpointValidator.isValidToken(resolvedToken) else { return false }
+        let record = CredentialRecord(version: 1, origin: origin, token: resolvedToken)
+        guard let data = try? JSONEncoder().encode(record) else { return false }
+        guard writeData(.baseURL, origin.data(using: .utf8)),
+              writeData(.token, resolvedToken.data(using: .utf8)),
+              writeCredentialBlob(data) else { return false }
+        guard let readBack = loadRecord(),
+              readBack.origin == origin, readBack.token == resolvedToken else {
+            return false
+        }
+        return true
+    }
+
+    private static func isValidBoundURL(_ raw: String) -> Bool {
+        ControlEndpointValidator.isValidBaseURL(raw)
+    }
+
+    private static func loadRecord() -> CredentialRecord? {
+        guard let data = readCredentialBlob(),
+              let record = try? JSONDecoder().decode(CredentialRecord.self, from: data)
+        else { return nil }
+        return record
     }
 
     static var groqKey: String? {
@@ -113,6 +163,49 @@ enum ControlKeychain {
               ControlEndpointValidator.isValidToken(token)
         else { return false }
         return true
+    }
+
+    private static let credentialAccount = "controlCredentialRecord"
+
+    private static func readCredentialBlob() -> Data? {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: credentialAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return data
+    }
+
+    @discardableResult
+    private static func writeCredentialBlob(_ data: Data?) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: credentialAccount,
+        ]
+        guard let data, !data.isEmpty else {
+            let status = SecItemDelete(query as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String:
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecAttrSynchronizable as String: false,
+        ]
+        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+        if status == errSecSuccess { return true }
+        if status == errSecItemNotFound {
+            var attributes = query
+            for (k, v) in update { attributes[k] = v }
+            return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+        }
+        return false
     }
 
     // Raw-data access for the history blob (same protection class).
@@ -236,40 +329,21 @@ struct ControlConfirmation: Identifiable, Equatable {
     let kind: ControlActionKind
     let recipient: String
     let text: String
+    var amount: Decimal? = nil
+    var currency: String? = nil
 
-    /// True only when this is exactly what his command named: the
-    /// action verb itself must be in his words (a negated command
-    /// never matches), and recipient+text must be non-empty and
-    /// present verbatim. An empty-field confirmation from a buggy or
-    /// hostile server therefore never auto-approves — including pay.
+    /// True only when every execution-relevant field named by the
+    /// server is present in his command. A matching recipient alone
+    /// never approves a payment whose amount was not spoken.
     func matchesExplicitCommand(_ command: String) -> Bool {
-        let haystack = " " + command.lowercased() + " "
-        let negations = [" لا ", " ما ", " مو ", "never", "don't", "do not"]
-        if negations.contains(where: { haystack.contains($0) }) {
-            return false
-        }
-        let verbs: [String]
-        switch kind {
-        case .send: verbs = ["ارسل", "أرسل", "دز", "ابعث", "send"]
-        case .post: verbs = ["انشر", "نشر", "post"]
-        case .delete: verbs = ["احذف", "امسح", "delete"]
-        case .pay: verbs = ["ادفع", "دفع", "pay", "اشتري", "شراء", "buy"]
-        case .other: return false
-        }
-        guard verbs.contains(where: { haystack.contains($0) }) else {
-            return false
-        }
-        let recipientOK = !recipient.isEmpty &&
-            haystack.contains(recipient.lowercased())
-        let textOK = !text.isEmpty &&
-            haystack.contains(text.lowercased())
-        // Send/post need both fields named; delete/pay need the
-        // target/text named. Empty never rides on his permission.
-        switch kind {
-        case .send, .post: return recipientOK && textOK
-        case .delete, .pay: return recipientOK || textOK
-        case .other: return false
-        }
+        ControlConfirmationLogic.matchesExplicitCommand(
+            AuthorizedAction(
+                kind: ControlActionKindName(rawValue: kind.rawValue) ?? .other,
+                recipient: recipient.isEmpty ? nil : recipient,
+                content: text.isEmpty ? nil : text,
+                amount: amount,
+                currency: currency),
+            command: command)
     }
 }
 
@@ -292,35 +366,67 @@ struct ControlHistoryEntry: Identifiable, Codable, Equatable {
 enum ControlHistoryStore {
     private static let legacyKey = "control.history.v1"
     private static let cap = 50
+    private static let lock = NSLock()
+    private static var memory: [ControlHistoryEntry]?
+    static var onChange: (([ControlHistoryEntry]) -> Void)?
 
     static func load() -> [ControlHistoryEntry] {
+        lock.lock(); defer { lock.unlock() }
+        if let memory { return memory }
+        let loaded = readDisk()
+        memory = loaded
+        return loaded
+    }
+
+    static func snapshot() -> [ControlHistoryEntry] { load() }
+
+    static func append(_ entry: ControlHistoryEntry) {
+        lock.lock()
+        var entries = memory ?? readDisk()
+        entries.insert(entry, at: 0)
+        entries = Array(entries.prefix(cap))
+        memory = entries
+        lock.unlock()
+        persistAsync(entries)
+        onChange?(entries)
+    }
+
+    static func save(_ entries: [ControlHistoryEntry]) {
+        let trimmed = Array(entries.prefix(cap))
+        lock.lock(); memory = trimmed; lock.unlock()
+        persistAsync(trimmed)
+    }
+
+    static func clear() {
+        lock.lock(); memory = []; lock.unlock()
+        ControlKeychain.writeHistoryData(nil)
+        UserDefaults.standard.removeObject(forKey: legacyKey)
+        onChange?([])
+    }
+
+    private static func readDisk() -> [ControlHistoryEntry] {
         if let data = ControlKeychain.readHistoryData(),
            let entries = try? JSONDecoder().decode(
             [ControlHistoryEntry].self, from: data) {
             return Array(entries.prefix(cap))
         }
-        // One-time migration: transcripts are private text and do not
-        // belong in UserDefaults (backed up, unprotected).
         if let data = UserDefaults.standard.data(forKey: legacyKey),
            let entries = try? JSONDecoder().decode(
             [ControlHistoryEntry].self, from: data) {
-            save(entries)
+            persistAsync(entries)
             UserDefaults.standard.removeObject(forKey: legacyKey)
             return Array(entries.prefix(cap))
         }
         return []
     }
 
-    static func save(_ entries: [ControlHistoryEntry]) {
+    private static func persistAsync(_ entries: [ControlHistoryEntry]) {
         let trimmed = Array(entries.prefix(cap))
-        if let data = try? JSONEncoder().encode(trimmed) {
-            ControlKeychain.writeHistoryData(data)
+        DispatchQueue.global(qos: .utility).async {
+            if let data = try? JSONEncoder().encode(trimmed) {
+                ControlKeychain.writeHistoryData(data)
+            }
+            UserDefaults.standard.removeObject(forKey: legacyKey)
         }
-        UserDefaults.standard.removeObject(forKey: legacyKey)
-    }
-
-    static func clear() {
-        ControlKeychain.writeHistoryData(nil)
-        UserDefaults.standard.removeObject(forKey: legacyKey)
     }
 }

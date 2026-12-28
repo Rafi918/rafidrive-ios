@@ -99,7 +99,7 @@ final class UploadEngine: NSObject, ObservableObject {
     private override init() {
         super.init()
         let config = URLSessionConfiguration.background(
-            withIdentifier: SharedConstants.backgroundSessionID)
+            withIdentifier: SharedConstants.uploadSessionID)
         config.isDiscretionary = false            // start now, don't wait for "ideal" conditions
         config.sessionSendsLaunchEvents = true    // relaunch app to deliver completion events
         // Only claim the shared container when the entitlement is really
@@ -110,10 +110,6 @@ final class UploadEngine: NSObject, ObservableObject {
         config.allowsCellularAccess = true
         config.waitsForConnectivity = true
         config.httpMaximumConnectionsPerHost = SharedConstants.maxParallelChunks
-        // Hand over between Wi-Fi and cellular instead of failing the
-        // chunk and re-sending 8 MiB from zero. (Handover needs no
-        // special entitlement; aggregate would.)
-        config.multipathServiceType = .handover
         // Idle timeout, not total: a stalled connection gets 2 minutes
         // to recover before the chunk restarts (default 60s restarted
         // chunks on flaky links that would have recovered).
@@ -254,6 +250,10 @@ final class UploadEngine: NSObject, ObservableObject {
         cancelTasks(for: id)
         if let item = items.first(where: { $0.id == id }) {
             deleteLocalFiles(for: item)
+            if let assetID = item.sourceAssetID {
+                BackupAssetStore.markResourcePending(
+                    assetID: assetID, resourceID: item.id.uuidString)
+            }
         }
         items.removeAll { $0.id == id }
         activeItemIDs.remove(id)
@@ -691,10 +691,10 @@ final class UploadEngine: NSObject, ObservableObject {
                     $0.id != itemID && $0.contentHash == hash
                         && ($0.state == .done || $0.state == .duplicate)
                 }
-                if alreadyInQueue || UploadedRegistry.contains(hash: hash) {
-                    markDuplicate(itemID)
-                    return
-                }
+                // Local registry hits are hints only. Remote verification
+                // decides whether the staged copy may be deleted.
+                _ = alreadyInQueue
+                _ = UploadedRegistry.contains(hash: hash)
             }
             guard isStillActive(itemID, generation: generation) else { return }
             let resolved = try await resolvedTask
@@ -1019,7 +1019,8 @@ final class UploadEngine: NSObject, ObservableObject {
                     base: resolved.base, token: token, hash: hash, size: item.size)
             }
             var listed: [(name: String, folder: String, size: Int64, verified: Bool)] = []
-            if !exists, let remote = try? await APIClient.fetchFiles(
+            if item.contentHash == nil || item.contentHash?.isEmpty == true,
+               let remote = try? await APIClient.fetchFiles(
                 base: resolved.base, token: token) {
                 listed = remote.files.map {
                     (name: $0.name, folder: $0.folder, size: $0.size, verified: $0.verified)
@@ -1059,12 +1060,13 @@ final class UploadEngine: NSObject, ObservableObject {
             $0.awaitingVerification = nil
             $0.serverJobID = nil
         }
-        deleteLocalFiles(for: item)
-        completeBackupAssetIfReady(item)
-        activeItemIDs.remove(itemID)
         if let hash = item.contentHash {
             UploadedRegistry.record(hash: hash, name: item.name, size: item.size)
         }
+        persist()
+        deleteLocalFiles(for: item)
+        completeBackupAssetIfReady(item)
+        activeItemIDs.remove(itemID)
         gateOverrides.remove(itemID)
         lastProgressAt[itemID] = nil
         finishedThisSession += 1
@@ -1229,11 +1231,8 @@ final class UploadEngine: NSObject, ObservableObject {
     /// not mark the asset done while its sibling is still queued.
     private func completeBackupAssetIfReady(_ item: UploadItem) {
         guard let assetID = item.sourceAssetID else { return }
-        let unfinished = items.contains {
-            $0.sourceAssetID == assetID
-                && $0.state != .done && $0.state != .duplicate
-        }
-        if !unfinished {
+        BackupAssetStore.markVerified(assetID: assetID, resourceID: item.id.uuidString)
+        if BackupAssetStore.isManifestComplete(assetID) {
             BackupAssetStore.markCompleted(assetID)
         }
     }

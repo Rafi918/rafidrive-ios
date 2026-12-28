@@ -3,26 +3,34 @@ import Darwin
 import Foundation
 import Speech
 
-/// Arabic dictation (on-device only). Iraqi dialect has no dedicated
-/// model; ar-SA is the closest and MSA-izes his words — the
-/// transcript stays visible/editable and typed input always works.
-///
-/// Two modes:
-/// - Push-to-talk: hold, speak, release sends (`start`/`stop`).
-/// - Continuous «وضع مستمر: احجي وينفّذ»: each utterance is emitted
-///   after a configurable silence window, recognition restarts
-///   immediately, and listening continues until the session stops it.
+enum AudioState: Equatable {
+    case idle
+    case starting
+    case listening
+    case userPaused
+    case speaking
+    case interrupted
+    case recovering
+}
+
+enum CaptureSuspendReason: Hashable {
+    case user
+    case tts
+    case interruption
+}
+
+/// Arabic dictation (on-device only). Prefers ar-IQ when the OS lists
+/// it and it supports on-device recognition, then ar-SA, then ar.
 @MainActor
 final class ControlSpeech: ObservableObject {
     @Published private(set) var transcript = ""
     @Published private(set) var isListening = false
     @Published private(set) var errorText: String?
     @Published private(set) var inputLevel: Float = 0
+    @Published private(set) var audioState: AudioState = .idle
 
-    private let audioEngine = AVAudioEngine()
+    private var audioEngine = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
-    /// Tap thread and MainActor share this box. The request itself
-    /// must never be read from a nonisolated method on this class.
     private let tapBox = TapBox()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
@@ -32,15 +40,19 @@ final class ControlSpeech: ObservableObject {
     private(set) var continuous = false
     private var silenceTimer: DispatchWorkItem?
     private var restartTimer: DispatchWorkItem?
+    private var routeDebounce: DispatchWorkItem?
     private var generation = 0
     private var startGeneration = 0
     private var starting = false
     private var observers: [NSObjectProtocol] = []
     private var utteranceStarted: Date?
-    /// While TTS is speaking the tap still measures level but does
-    /// not feed the recognizer, so the spoken reply cannot become
-    /// the next command.
+    private var lastPartialChange = Date.distantPast
+    private var recoveryAttempts = 0
+    private var suspendReasons: Set<CaptureSuspendReason> = []
+    private var lastMeterPublish = Date.distantPast
+    private var incompleteHold: String?
     private(set) var capturePaused = false
+    var isCaptureActive: Bool { isListening && !capturePaused && audioState == .listening }
 
     deinit {
         if audioEngine.isRunning { audioEngine.stop() }
@@ -69,6 +81,7 @@ final class ControlSpeech: ObservableObject {
     }
 
     func stopContinuous() {
+        startGeneration &+= 1
         continuous = false
         teardown()
     }
@@ -78,20 +91,26 @@ final class ControlSpeech: ObservableObject {
         starting = true
         startGeneration += 1
         let startGen = startGeneration
+        audioState = .starting
         defer { starting = false }
         errorText = nil
         transcript = ""
-        guard await requestPermissions() else { return }
+        incompleteHold = nil
+        guard await requestPermissions() else {
+            audioState = .idle
+            return
+        }
         guard startGen == startGeneration else { return }
 
-        recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ar-SA"))
-            ?? SFSpeechRecognizer(locale: Locale(identifier: "ar"))
+        recognizer = Self.makeRecognizer()
         guard let recognizer, recognizer.isAvailable else {
             errorText = "التعرّف على الصوت غير متاح الآن — اكتب الأمر"
+            audioState = .idle
             return
         }
         guard recognizer.supportsOnDeviceRecognition else {
             errorText = "التعرّف على الجهاز غير متاح — اكتب الأمر"
+            audioState = .idle
             return
         }
 
@@ -99,6 +118,7 @@ final class ControlSpeech: ObservableObject {
             try configureSession()
         } catch {
             errorText = "تعذّر تشغيل الميكروفون"
+            audioState = .idle
             return
         }
         observeAudioSession()
@@ -113,6 +133,8 @@ final class ControlSpeech: ObservableObject {
             return
         }
         isListening = true
+        audioState = .listening
+        recoveryAttempts = 0
         autoStop?.cancel()
         if !continuous {
             let stopItem = DispatchWorkItem { [weak self] in
@@ -123,6 +145,19 @@ final class ControlSpeech: ObservableObject {
                                           execute: stopItem)
         }
         beginRecognition()
+    }
+
+    private static func makeRecognizer() -> SFSpeechRecognizer? {
+        let candidates = ["ar-IQ", "ar-SA", "ar"]
+        for identifier in candidates {
+            let locale = Locale(identifier: identifier)
+            guard let recognizer = SFSpeechRecognizer(locale: locale) else { continue }
+            if recognizer.isAvailable && recognizer.supportsOnDeviceRecognition {
+                return recognizer
+            }
+        }
+        return SFSpeechRecognizer(locale: Locale(identifier: "ar-SA"))
+            ?? SFSpeechRecognizer(locale: Locale(identifier: "ar"))
     }
 
     private func configureSession() throws {
@@ -141,13 +176,9 @@ final class ControlSpeech: ObservableObject {
             return false
         }
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) {
-            [weak self] buffer, _ in
-            self?.tapBox.append(buffer)
-            let level = TapBox.rms(buffer)
-            Task { @MainActor in
-                self?.publishLevel(level)
-            }
+        let box = tapBox
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            box.append(buffer)
         }
         audioEngine.prepare()
         do {
@@ -158,28 +189,31 @@ final class ControlSpeech: ObservableObject {
         }
     }
 
-    private func publishLevel(_ level: Float) {
-        // Light smoothing so the meter feels live without 40 Hz UI churn.
-        inputLevel = inputLevel * 0.55 + level * 0.45
-    }
-
-    func pauseCapture() {
+    func pauseCapture(reason: CaptureSuspendReason = .user) {
+        suspendReasons.insert(reason)
         capturePaused = true
         tapBox.paused = true
         silenceTimer?.cancel()
+        if reason == .user { audioState = .userPaused }
+        if reason == .tts { audioState = .speaking }
+        if reason == .interruption { audioState = .interrupted }
+        isListening = reason == .user ? false : isListening
     }
 
-    func resumeCapture() {
+    func resumeCapture(reason: CaptureSuspendReason = .user) {
+        suspendReasons.remove(reason)
+        guard suspendReasons.isEmpty else { return }
         capturePaused = false
         tapBox.paused = false
         if continuous, audioEngine.isRunning {
             beginRecognition()
             isListening = true
+            audioState = .listening
         }
     }
 
     private func setTapRequest(_ request: SFSpeechAudioBufferRecognitionRequest?) {
-        tapBox.request = request
+        tapBox.retireAndReplace(request)
         self.request = request
     }
 
@@ -192,6 +226,7 @@ final class ControlSpeech: ObservableObject {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.requiresOnDeviceRecognition = true
+        request.contextualStrings = Self.contextualStrings()
         setTapRequest(request)
         task = recognizer.recognitionTask(with: request) {
             [weak self] result, error in
@@ -202,8 +237,18 @@ final class ControlSpeech: ObservableObject {
         }
     }
 
+    private static func contextualStrings() -> [String] {
+        var values = [
+            "رافي", "افتح واتساب", "افتح يوتيوب", "كافي", "الغي", "اكد",
+            "واتساب", "يوتيوب", "سناب", "خرائط",
+        ]
+        values.append(contentsOf: ControlMacroStore.load().map(\.phrase))
+        return Array(values.prefix(100))
+    }
+
     private func handle(result: SFSpeechRecognitionResult?,
                         error: Error?) {
+        publishMeterIfNeeded()
         if capturePaused { return }
         if let result {
             let text = String(
@@ -211,13 +256,14 @@ final class ControlSpeech: ObservableObject {
             let changed = text != transcript
             transcript = text
             if continuous, !transcript.isEmpty, changed {
+                lastPartialChange = Date()
                 if utteranceStarted == nil {
                     utteranceStarted = Date()
                 }
                 onActivity?()
                 if let started = utteranceStarted,
                    Date().timeIntervalSince(started) > 8 {
-                    emitUtterance()
+                    holdIncomplete("الجملة طويلة — كمّل أو أعد الأمر")
                     return
                 }
                 armSilenceTimer()
@@ -225,7 +271,10 @@ final class ControlSpeech: ObservableObject {
         }
         guard error != nil || result?.isFinal == true else { return }
         if continuous {
-            if !transcript.trimmingCharacters(
+            if error != nil, !transcript.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty {
+                holdIncomplete("ما اكتمل الكلام — أعد الأمر")
+            } else if !transcript.trimmingCharacters(
                 in: .whitespacesAndNewlines).isEmpty {
                 emitUtterance()
             } else {
@@ -236,15 +285,32 @@ final class ControlSpeech: ObservableObject {
         }
     }
 
+    private func holdIncomplete(_ message: String) {
+        incompleteHold = transcript
+        errorText = message
+        silenceTimer?.cancel()
+        utteranceStarted = nil
+        transcript = ""
+        beginRecognition()
+    }
+
     private func armSilenceTimer() {
         silenceTimer?.cancel()
-        let timeout = ControlPrefs.silenceTimeout
+        let timeout = adaptiveSilence()
         let item = DispatchWorkItem { [weak self] in
             Task { @MainActor in self?.emitUtterance() }
         }
         silenceTimer = item
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout,
                                       execute: item)
+    }
+
+    private func adaptiveSilence() -> TimeInterval {
+        let text = ControlPhrase.normalize(transcript)
+        if ControlLocalRouter.match(transcript) != nil { return 0.45 }
+        if text.hasSuffix(" و") || text.hasSuffix(" بعدين") { return 1.3 }
+        if text.filter(\.isNumber).count >= 7 { return 1.1 }
+        return ControlPrefs.silenceTimeout
     }
 
     private func emitUtterance() {
@@ -261,18 +327,27 @@ final class ControlSpeech: ObservableObject {
     private func scheduleRestart() {
         guard continuous else { return }
         restartTimer?.cancel()
+        recoveryAttempts += 1
+        if recoveryAttempts > 6 {
+            errorText = "تعذّر استعادة الميكروفون — أعد تشغيل الاستماع"
+            audioState = .idle
+            return
+        }
+        audioState = .recovering
+        let delay = min(0.6 * pow(2.0, Double(recoveryAttempts - 1)), 8)
         let item = DispatchWorkItem { [weak self] in
             Task { @MainActor in
                 guard let self, self.continuous else { return }
                 if self.audioEngine.isRunning {
                     self.beginRecognition()
+                    self.audioState = .listening
                 } else {
                     self.restartEngine()
                 }
             }
         }
         restartTimer = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6,
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay,
                                       execute: item)
     }
 
@@ -288,9 +363,19 @@ final class ControlSpeech: ObservableObject {
                     AVAudioSessionInterruptionTypeKey] as? UInt)
                     .flatMap(AVAudioSession.InterruptionType.init)
                 if type == .began {
+                    self.silenceTimer?.cancel()
+                    self.transcript = ""
+                    self.pauseCapture(reason: .interruption)
                     self.isListening = false
                 } else if type == .ended {
-                    self.restartEngine()
+                    let options = (note.userInfo?[
+                        AVAudioSessionInterruptionOptionKey] as? UInt)
+                        .flatMap(AVAudioSession.InterruptionOptions.init)
+                    if options?.contains(.shouldResume) == true,
+                       self.suspendReasons.contains(.interruption) {
+                        self.resumeCapture(reason: .interruption)
+                        self.restartEngine()
+                    }
                 }
             }
         })
@@ -298,16 +383,14 @@ final class ControlSpeech: ObservableObject {
             forName: AVAudioSession.routeChangeNotification,
             object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.continuous else { return }
-                self.restartEngine()
+                self?.debounceRouteRestart()
             }
         })
         observers.append(center.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: audioEngine, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.continuous else { return }
-                self.restartEngine()
+                self?.debounceRouteRestart()
             }
         })
         observers.append(center.addObserver(
@@ -315,9 +398,26 @@ final class ControlSpeech: ObservableObject {
             object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.continuous else { return }
-                self.restartEngine()
+                self.recreateEngine()
             }
         })
+    }
+
+    private func debounceRouteRestart() {
+        guard continuous else { return }
+        routeDebounce?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor in self?.restartEngine() }
+        }
+        routeDebounce = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: item)
+    }
+
+    private func recreateEngine() {
+        if audioEngine.isRunning { audioEngine.stop() }
+        audioEngine.inputNode.removeTap(onBus: 0)
+        audioEngine = AVAudioEngine()
+        restartEngine()
     }
 
     private func restartEngine() {
@@ -331,7 +431,9 @@ final class ControlSpeech: ObservableObject {
         if audioEngine.isRunning { audioEngine.stop() }
         if installTapAndStartEngine() {
             isListening = true
+            audioState = capturePaused ? audioState : .listening
             if !capturePaused { beginRecognition() }
+            recoveryAttempts = 0
         } else {
             scheduleRestart()
         }
@@ -345,19 +447,47 @@ final class ControlSpeech: ObservableObject {
         return final
     }
 
+    /// Push-to-talk finalization: stop feeding audio, end the request,
+    /// wait briefly for the recognizer's final result, then tear down.
+    func finishPushToTalk() async -> String {
+        startGeneration += 1
+        tapBox.paused = true
+        request?.endAudio()
+        let deadline = Date().addingTimeInterval(0.3)
+        var last = transcript
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            if transcript != last { last = transcript }
+        }
+        let final = (transcript.isEmpty ? last : transcript)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        teardown()
+        return final
+    }
+
     func cancel() {
         startGeneration += 1
         transcript = ""
         teardown()
     }
 
+    private func publishMeterIfNeeded() {
+        let now = Date()
+        guard now.timeIntervalSince(lastMeterPublish) >= 0.055 else { return }
+        lastMeterPublish = now
+        let level = tapBox.latestLevel
+        inputLevel = inputLevel * 0.55 + level * 0.45
+    }
+
     private func teardown() {
         generation += 1
         continuous = false
         capturePaused = false
+        suspendReasons = []
         tapBox.paused = false
         utteranceStarted = nil
         inputLevel = 0
+        audioState = .idle
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -368,6 +498,8 @@ final class ControlSpeech: ObservableObject {
         silenceTimer = nil
         restartTimer?.cancel()
         restartTimer = nil
+        routeDebounce?.cancel()
+        routeDebounce = nil
         if audioEngine.isRunning { audioEngine.stop() }
         audioEngine.inputNode.removeTap(onBus: 0)
         request?.endAudio()
@@ -385,23 +517,40 @@ private final class TapBox: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: SFSpeechAudioBufferRecognitionRequest?
     private var storedPaused = false
-
-    var request: SFSpeechAudioBufferRecognitionRequest? {
-        get { lock.lock(); defer { lock.unlock() }; return stored }
-        set { lock.lock(); stored = newValue; lock.unlock() }
-    }
+    private var appending = false
+    private(set) var latestLevel: Float = 0
 
     var paused: Bool {
         get { lock.lock(); defer { lock.unlock() }; return storedPaused }
         set { lock.lock(); storedPaused = newValue; lock.unlock() }
     }
 
+    func retireAndReplace(_ request: SFSpeechAudioBufferRecognitionRequest?) {
+        lock.lock()
+        stored = nil
+        lock.unlock()
+        // Do not call endAudio while an append is in flight.
+        lock.lock()
+        while appending {
+            lock.unlock()
+            Thread.sleep(forTimeInterval: 0.001)
+            lock.lock()
+        }
+        stored = request
+        lock.unlock()
+    }
+
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
         let paused = storedPaused
         let request = stored
+        appending = true
         lock.unlock()
+        latestLevel = Self.rms(buffer)
         if !paused { request?.append(buffer) }
+        lock.lock()
+        appending = false
+        lock.unlock()
     }
 
     static func rms(_ buffer: AVAudioPCMBuffer) -> Float {

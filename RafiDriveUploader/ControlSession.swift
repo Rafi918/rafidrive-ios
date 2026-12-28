@@ -26,24 +26,41 @@ final class ControlSession: ObservableObject {
     let speech = ControlSpeech()
     private var sessionID = UUID().uuidString
     private var lastCommand = ""
+    private var warmupTask: Task<Void, Never>?
     private var workTask: Task<Void, Never>?
     @Published private(set) var continuousActive = false
     private var silenceWatchdog: Task<Void, Never>?
     private var commandChain: Task<Void, Never>?
+    private var activeCommandTask: Task<Void, Never>?
+    private var startupTask: Task<Void, Never>?
     private var keepAliveTask: Task<Void, Never>?
     /// Bumped when continuous mode stops: commands still queued
     /// behind a running one are dropped, never executed after كافي.
     private var continuousGeneration = 0
+    private var commandGeneration = 0
     private var wakeArmedUntil: Date?
+    private var confirmArmedUntil: Date?
     private var pendingConfirm: PendingConfirm?
     private var utteranceHeardAt: Date?
+    private var answeredConfirmations: Set<String> = []
+    private var confirmationDepth = 0
+    private var activeCommandID: String?
+    private var executing = false
     static let stopWords: Set<String> = [
-        "كافي", "خلص", "خلاص", "انتهى", "بس كافي", "بس خلص",
+        "كافي", "خلص", "خلاص", "انتهى", "انتهي", "بس كافي", "بس خلص",
         "كافي خلص", "وقف الاستماع", "ايقاف الاستماع", "وقف"]
 
     private enum PendingConfirm {
-        case local(command: String, source: String)
+        case local(match: ControlLocalRouter.Match?, command: String, source: String)
         case server(ControlConfirmation, command: String)
+    }
+
+    private struct ExecutionContext {
+        let sessionID: String
+        let commandID: String
+        let source: String
+        let command: String
+        let generation: Int
     }
 
     /// ASR output is never clean: strip punctuation/diacritics and
@@ -51,13 +68,16 @@ final class ControlSession: ObservableObject {
     /// «كافي.» or «بس كافي» stop, but a real command that merely
     /// contains خلص mid-sentence still executes.
     static func isStopCommand(_ raw: String) -> Bool {
-        let cleaned = ControlPhrase.normalize(raw)
         // Whole-utterance only. Matching the first/last word treated
         // «وقف الفيديو» as a stop command and swallowed a real order.
-        return stopWords.contains(cleaned)
+        ControlRouting.isStopCommand(raw)
     }
 
-    private init() {}
+    private init() {
+        ControlHistoryStore.onChange = { [weak self] entries in
+            self?.history = entries
+        }
+    }
 
     /// AssistiveTouch long-press / Siri phrase entry point.
     func requestStart(source: String) {
@@ -66,6 +86,7 @@ final class ControlSession: ObservableObject {
     }
 
     /// Fire-and-forget warmup so reconnect overlaps his speech.
+    /// Does not share `workTask` with command dispatch.
     func warmup(source: String) {
         guard ControlKeychain.isConfigured else {
             if !ControlPrefs.localRouterEnabled {
@@ -73,24 +94,27 @@ final class ControlSession: ObservableObject {
             }
             return
         }
-        sessionID = UUID().uuidString
-        state = .warming
-        note("يجهّز الاتصال")
+        if warmupTask != nil, state == .warming { return }
         let id = sessionID
-        workTask?.cancel()
-        workTask = Task {
+        if state != .sending && state != .retrying && state != .listening {
+            state = .warming
+        }
+        note("يجهّز الاتصال")
+        warmupTask = Task { [weak self] in
+            guard let self else { return }
             do {
-                _ = try await client.warmup(sessionID: id, source: source)
-                if !Task.isCancelled, state == .warming {
-                    state = .idle
-                    connectionLabel = "الخادم جاهز"
-                }
+                _ = try await self.client.warmup(sessionID: id, source: source)
+                guard !Task.isCancelled, id == self.sessionID else { return }
+                if self.state == .warming { self.state = .idle }
+                self.connectionLabel = "الخادم جاهز"
             } catch {
-                if !Task.isCancelled {
-                    connectionLabel = "الخادم غير متصل"
-                    state = .failed(Self.friendly(error))
+                guard !Task.isCancelled, id == self.sessionID else { return }
+                self.connectionLabel = "الخادم غير متصل"
+                if self.state == .warming {
+                    self.state = .failed(Self.friendly(error))
                 }
             }
+            self.warmupTask = nil
         }
     }
 
@@ -98,7 +122,9 @@ final class ControlSession: ObservableObject {
         let command = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !command.isEmpty else { return }
         workTask?.cancel()
-        workTask = Task { _ = await self.dispatch(command: command, source: source) }
+        commandGeneration += 1
+        let generation = commandGeneration
+        workTask = Task { _ = await self.dispatch(command: command, source: source, generation: generation) }
     }
 
     func replay(_ entry: ControlHistoryEntry) {
@@ -107,26 +133,38 @@ final class ControlSession: ObservableObject {
 
     @discardableResult
     private func answerConfirmation(_ confirmation: ControlConfirmation,
-                                    approved: Bool) async -> Bool {
+                                    approved: Bool,
+                                    context: ExecutionContext) async -> Bool {
+        if answeredConfirmations.contains(confirmation.id) { return false }
+        answeredConfirmations.insert(confirmation.id)
+        confirmationDepth += 1
+        defer { confirmationDepth -= 1 }
+        guard confirmationDepth <= 3 else {
+            let line = "توقف: إجراء لم تطلبه"
+            record(command: context.command, outcome: line, succeeded: false, source: "server")
+            state = .done(line)
+            await speak(line)
+            return false
+        }
         state = .sending
-        let id = sessionID
-        let command = lastCommand
         do {
             let response = try await client.confirm(
-                sessionID: id, confirmationID: confirmation.id,
+                sessionID: context.sessionID, confirmationID: confirmation.id,
                 approved: approved)
+            guard isCurrent(context) else { return false }
             if approved {
-                return await handle(response, command: command, source: "server")
+                return await handle(response, context: context)
             }
             let line = "توقف: إجراء لم تطلبه"
-            record(command: command, outcome: line, succeeded: false,
+            record(command: context.command, outcome: line, succeeded: false,
                    source: "server")
             state = .done(line)
             await speak(line)
             return false
         } catch {
             if error is CancellationError { return false }
-            record(command: command, outcome: Self.friendly(error),
+            guard isCurrent(context) else { return false }
+            record(command: context.command, outcome: Self.friendly(error),
                    succeeded: false, source: "server")
             state = .failed(Self.friendly(error))
             return false
@@ -147,10 +185,20 @@ final class ControlSession: ObservableObject {
         let generation = continuousGeneration
         if ControlKeychain.isConfigured { warmup(source: "continuous") }
         startKeepAlive()
+        ControlNowPlaying.shared.onPlay = { [weak self] in
+            guard let self else { return }
+            self.speech.resumeCapture()
+            ControlNowPlaying.shared.publish(listening: true)
+        }
+        ControlNowPlaying.shared.onPause = { [weak self] in
+            guard let self else { return }
+            self.speech.pauseCapture(reason: .user)
+            ControlNowPlaying.shared.publish(listening: false)
+        }
         ControlNowPlaying.shared.onToggle = { [weak self] in
             guard let self else { return }
-            if self.speech.isListening {
-                self.speech.pauseCapture()
+            if self.speech.isCaptureActive {
+                self.speech.pauseCapture(reason: .user)
                 ControlNowPlaying.shared.publish(listening: false)
             } else {
                 self.speech.resumeCapture()
@@ -179,6 +227,10 @@ final class ControlSession: ObservableObject {
                 Task { await self.speak("وقفت الاستماع") }
                 return
             }
+            if ControlLocalRouter.isCancel(clean) {
+                self.bargeInCancel()
+                return
+            }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             self.armSilenceWatchdog(speech: speech)
             let previous = self.commandChain
@@ -188,8 +240,10 @@ final class ControlSession: ObservableObject {
                       generation == self.continuousGeneration else {
                     return
                 }
+                self.commandGeneration += 1
                 let succeeded = await self.dispatch(
-                    command: clean, source: "continuous")
+                    command: clean, source: "continuous",
+                    generation: self.commandGeneration)
                 UINotificationFeedbackGenerator().notificationOccurred(
                     succeeded ? .success : .error)
                 if self.continuousActive {
@@ -198,8 +252,10 @@ final class ControlSession: ObservableObject {
             }
         }
         armSilenceWatchdog(speech: speech)
-        Task { @MainActor in
+        startupTask?.cancel()
+        startupTask = Task { @MainActor in
             await speech.startContinuous()
+            guard !Task.isCancelled, generation == self.continuousGeneration else { return }
             if continuousActive, !speech.isListening {
                 stopContinuous(speech: speech)
                 state = .failed(speech.errorText
@@ -211,16 +267,46 @@ final class ControlSession: ObservableObject {
     func stopContinuous(speech: ControlSpeech) {
         continuousActive = false
         continuousGeneration += 1
+        commandGeneration += 1
         silenceWatchdog?.cancel()
         keepAliveTask?.cancel()
         keepAliveTask = nil
+        startupTask?.cancel()
+        startupTask = nil
+        commandChain?.cancel()
+        commandChain = nil
+        activeCommandTask?.cancel()
+        activeCommandTask = nil
         pendingConfirm = nil
         awaitingVoiceConfirm = false
+        wakeArmedUntil = nil
+        confirmArmedUntil = nil
+        utteranceHeardAt = nil
         speech.onUtterance = nil
         speech.onActivity = nil
         speech.stopContinuous()
         ControlNowPlaying.shared.deactivate()
         ControlVoiceFeedback.shared.stop()
+        setIdleTimerDisabled(false)
+    }
+
+    private func bargeInCancel() {
+        commandGeneration += 1
+        commandChain?.cancel()
+        commandChain = nil
+        activeCommandTask?.cancel()
+        workTask?.cancel()
+        pendingConfirm = nil
+        awaitingVoiceConfirm = false
+        confirmArmedUntil = nil
+        ControlVoiceFeedback.shared.stop()
+        speech.resumeCapture()
+        let id = sessionID
+        let commandID = activeCommandID
+        Task { await client.cancelRemote(sessionID: id, commandID: commandID) }
+        state = .done("لغيت الأمر")
+        note("إلغاء فوري")
+        Task { await speak("لغيت الأمر") }
     }
 
     private func armSilenceWatchdog(speech: ControlSpeech) {
@@ -229,6 +315,11 @@ final class ControlSession: ObservableObject {
             try? await Task.sleep(nanoseconds: 30_000_000_000)
             guard let self, let speech, self.continuousActive,
                   !Task.isCancelled else { return }
+            if self.executing || self.awaitingVoiceConfirm
+                || ControlVoiceFeedback.shared.isSpeaking {
+                self.armSilenceWatchdog(speech: speech)
+                return
+            }
             self.stopContinuous(speech: speech)
             self.state = .done("وقفت الاستماع لعدم وجود أوامر")
         }
@@ -236,23 +327,25 @@ final class ControlSession: ObservableObject {
 
     @discardableResult
     func sendAndWait(command raw: String, source: String) async -> Bool {
-        await dispatch(command: raw, source: source)
+        commandGeneration += 1
+        return await dispatch(command: raw, source: source, generation: commandGeneration)
     }
 
     /// Stop button / barge-in: cancels local work and asks the
     /// server to cancel if it exposes `/control/cancel`.
     func stop() {
-        workTask?.cancel()
-        workTask = nil
-        commandChain?.cancel()
-        pendingConfirm = nil
-        awaitingVoiceConfirm = false
-        ControlVoiceFeedback.shared.stop()
-        speech.resumeCapture()
-        let id = sessionID
-        Task { await client.cancelRemote(sessionID: id, commandID: nil) }
+        bargeInCancel()
         state = .idle
         note("توقف")
+    }
+
+    func lockInterrupted() {
+        if continuousActive { stopContinuous(speech: speech) }
+        stop()
+        wakeArmedUntil = nil
+        confirmArmedUntil = nil
+        pendingConfirm = nil
+        awaitingVoiceConfirm = false
     }
 
     func clearHistory() {
@@ -263,7 +356,7 @@ final class ControlSession: ObservableObject {
     // MARK: - Dispatch
 
     @discardableResult
-    private func dispatch(command raw: String, source: String) async -> Bool {
+    private func dispatch(command raw: String, source: String, generation: Int) async -> Bool {
         var command = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !command.isEmpty else { return false }
         let started = Date()
@@ -271,27 +364,35 @@ final class ControlSession: ObservableObject {
             lastSTTMs = Int(Date().timeIntervalSince(heard) * 1000)
         }
         utteranceHeardAt = nil
+        executing = true
+        setIdleTimerDisabled(true)
+        defer {
+            executing = false
+            setIdleTimerDisabled(false)
+        }
 
-        if ControlLocalRouter.isCancel(command), state.isBusy || awaitingVoiceConfirm {
-            stop()
-            await speak("لغيت الأمر")
+        if ControlLocalRouter.isCancel(command),
+           state.isBusy || awaitingVoiceConfirm || executing {
+            bargeInCancel()
             return false
         }
 
         if let pending = pendingConfirm {
-            return await resolveConfirm(pending, utterance: command)
+            return await resolveConfirm(pending, utterance: command, generation: generation)
         }
 
         if ControlPrefs.wakeWordEnabled, source == "continuous" {
             if let stripped = ControlLocalRouter.stripWakeWord(
                 command, wakeWord: ControlPrefs.wakeWord) {
-                wakeArmedUntil = Date().addingTimeInterval(8)
                 if stripped.isEmpty {
+                    wakeArmedUntil = Date().addingTimeInterval(8)
                     state = .listening
                     note("سمعتك، تفضل")
                     await speak("تفضل")
                     return true
                 }
+                // Wake + full command consumes authorization immediately.
+                wakeArmedUntil = nil
                 command = stripped
             } else if let armed = wakeArmedUntil, armed > Date() {
                 wakeArmedUntil = nil
@@ -303,60 +404,102 @@ final class ControlSession: ObservableObject {
 
         lastCommand = command
         note("سمعت: \(command)")
+        let context = ExecutionContext(
+            sessionID: sessionID,
+            commandID: UUID().uuidString,
+            source: source,
+            command: command,
+            generation: generation)
+        activeCommandID = context.commandID
 
-        if ControlPrefs.voiceConfirmEnabled, ControlLocalRouter.isRisky(command),
-           ControlLocalRouter.match(command) == nil {
-            pendingConfirm = .local(command: command, source: source)
+        let resolved = resolveAction(command)
+        if requiresConfirmation(resolved, command: command) {
+            pendingConfirm = .local(match: resolved.match, command: resolved.payload, source: source)
             awaitingVoiceConfirm = true
+            confirmArmedUntil = Date().addingTimeInterval(12)
             state = .done("أمر حسّاس — گول أكّد أو لا")
             await speak("هذا أمر حساس. گول أكد أو لا")
-            return true
+            return false
         }
+        return await execute(resolved, context: context, started: started)
+    }
 
+    private struct ResolvedAction {
+        var match: ControlLocalRouter.Match?
+        var payload: String
+        var sendToServer: Bool
+    }
+
+    private func resolveAction(_ command: String) -> ResolvedAction {
         if ControlPrefs.localRouterEnabled,
            let match = ControlLocalRouter.match(command) {
             if case .server(let rewritten) = match.action {
-                return await sendToServer(rewritten, source: source, started: started)
+                return ResolvedAction(match: match, payload: rewritten, sendToServer: true)
             }
-            if match.risky, ControlPrefs.voiceConfirmEnabled {
-                pendingConfirm = .local(command: command, source: source)
-                awaitingVoiceConfirm = true
-                state = .done("أمر حسّاس — گول أكّد أو لا")
-                await speak("هذا أمر حساس. گول أكد أو لا")
-                return true
-            }
-            return await runLocal(match, command: command, started: started)
+            return ResolvedAction(match: match, payload: command, sendToServer: false)
         }
+        return ResolvedAction(match: nil, payload: command, sendToServer: true)
+    }
 
-        // Zero dead-ends: unrecognized / compound / open-ended speech
-        // always goes to the Kali agent with the raw transcript.
-        return await sendToServer(command, source: source, started: started)
+    private func requiresConfirmation(_ action: ResolvedAction, command: String) -> Bool {
+        guard ControlPrefs.voiceConfirmEnabled else { return false }
+        if let match = action.match, match.risky { return true }
+        if action.match == nil, ControlLocalRouter.isRisky(command) { return true }
+        return false
+    }
+
+    private func execute(_ action: ResolvedAction, context: ExecutionContext,
+                         started: Date) async -> Bool {
+        if action.sendToServer {
+            return await sendToServer(action.payload, context: context, started: started)
+        }
+        if let match = action.match {
+            return await runLocal(match, command: context.command, started: started)
+        }
+        return await sendToServer(context.command, context: context, started: started)
     }
 
     private func resolveConfirm(_ pending: PendingConfirm,
-                                utterance: String) async -> Bool {
+                                utterance: String,
+                                generation: Int) async -> Bool {
+        if let until = confirmArmedUntil, until < Date() {
+            pendingConfirm = nil
+            awaitingVoiceConfirm = false
+            await speak("انتهى وقت التأكيد")
+            return false
+        }
         if ControlLocalRouter.isConfirm(utterance) {
             pendingConfirm = nil
             awaitingVoiceConfirm = false
+            confirmArmedUntil = nil
             switch pending {
-            case .local(let command, let source):
-                if let match = ControlLocalRouter.match(command),
-                   case .server = match.action {
-                    return await sendToServer(command, source: source, started: Date())
-                }
-                if let match = ControlLocalRouter.match(command) {
+            case .local(let match, let command, let source):
+                let context = ExecutionContext(
+                    sessionID: sessionID, commandID: UUID().uuidString,
+                    source: source, command: command, generation: generation)
+                if let match {
+                    if case .server(let rewritten) = match.action {
+                        return await sendToServer(rewritten, context: context, started: Date())
+                    }
                     return await runLocal(match, command: command, started: Date())
                 }
-                return await sendToServer(command, source: source, started: Date())
-            case .server(let confirmation, _):
-                return await answerConfirmation(confirmation, approved: true)
+                return await sendToServer(command, context: context, started: Date())
+            case .server(let confirmation, let command):
+                let context = ExecutionContext(
+                    sessionID: sessionID, commandID: UUID().uuidString,
+                    source: "server", command: command, generation: generation)
+                return await answerConfirmation(confirmation, approved: true, context: context)
             }
         }
         if ControlLocalRouter.isDeny(utterance) || ControlLocalRouter.isCancel(utterance) {
             pendingConfirm = nil
             awaitingVoiceConfirm = false
-            if case .server(let confirmation, _) = pending {
-                return await answerConfirmation(confirmation, approved: false)
+            confirmArmedUntil = nil
+            if case .server(let confirmation, let command) = pending {
+                let context = ExecutionContext(
+                    sessionID: sessionID, commandID: UUID().uuidString,
+                    source: "server", command: command, generation: generation)
+                return await answerConfirmation(confirmation, approved: false, context: context)
             }
             let line = "توقف: إجراء لم تطلبه"
             record(command: lastCommand, outcome: line, succeeded: false, source: "local")
@@ -383,7 +526,7 @@ final class ControlSession: ObservableObject {
         return result.ok
     }
 
-    private func sendToServer(_ command: String, source: String,
+    private func sendToServer(_ command: String, context: ExecutionContext,
                               started: Date) async -> Bool {
         guard ControlKeychain.isConfigured else {
             let line = "افتح إعدادات التحكم وأدخل الرابط ورمز الاقتران أولاً"
@@ -397,7 +540,8 @@ final class ControlSession: ObservableObject {
         let networkStart = Date()
         do {
             let response = try await client.command(
-                sessionID: sessionID, source: source, text: command,
+                sessionID: context.sessionID, source: context.source, text: command,
+                commandID: context.commandID,
                 onRetry: { [weak self] _ in
                     Task { @MainActor in
                         if self?.state == .sending {
@@ -405,11 +549,13 @@ final class ControlSession: ObservableObject {
                         }
                     }
                 })
+            guard isCurrent(context) else { return false }
             lastNetworkMs = Int(Date().timeIntervalSince(networkStart) * 1000)
             lastLatencyMs = Int(Date().timeIntervalSince(started) * 1000)
-            return await handle(response, command: command, source: "server")
+            return await handle(response, context: context)
         } catch {
             if error is CancellationError { return false }
+            guard isCurrent(context) else { return false }
             lastNetworkMs = Int(Date().timeIntervalSince(networkStart) * 1000)
             lastLatencyMs = Int(Date().timeIntervalSince(started) * 1000)
             record(command: command, outcome: Self.friendly(error),
@@ -431,6 +577,7 @@ final class ControlSession: ObservableObject {
                 try? await Task.sleep(nanoseconds: delay)
                 guard let self, self.continuousActive, !Task.isCancelled else { return }
                 guard ControlKeychain.isConfigured else { continue }
+                if self.executing { continue }
                 if await self.client.health() {
                     self.connectionLabel = "الخادم جاهز"
                     delay = 20_000_000_000
@@ -453,24 +600,26 @@ final class ControlSession: ObservableObject {
 
     @discardableResult
     private func handle(_ response: ControlAPIClient.Response,
-                        command: String, source: String) async -> Bool {
+                        context: ExecutionContext) async -> Bool {
+        guard isCurrent(context) else { return false }
         if let confirmation = response.controlConfirmation {
-            if confirmation.matchesExplicitCommand(command) {
-                return await answerConfirmation(confirmation, approved: true)
+            if confirmation.matchesExplicitCommand(context.command) {
+                return await answerConfirmation(confirmation, approved: true, context: context)
             }
             if ControlPrefs.voiceConfirmEnabled {
-                pendingConfirm = .server(confirmation, command: command)
+                pendingConfirm = .server(confirmation, command: context.command)
                 awaitingVoiceConfirm = true
+                confirmArmedUntil = Date().addingTimeInterval(12)
                 let line = "الخادم يطلب تأكيد — گول أكّد أو لا"
                 state = .done(line)
                 await speak(line)
-                return true
+                return false
             }
-            return await answerConfirmation(confirmation, approved: false)
+            return await answerConfirmation(confirmation, approved: false, context: context)
         }
         let message = response.displayLine
-        record(command: command, outcome: message, succeeded: true,
-               source: source, latencyMs: lastLatencyMs,
+        record(command: context.command, outcome: message, succeeded: true,
+               source: context.source, latencyMs: lastLatencyMs,
                sttMs: lastSTTMs, networkMs: lastNetworkMs)
         state = .done(message)
         connectionLabel = "الخادم جاهز"
@@ -478,16 +627,19 @@ final class ControlSession: ObservableObject {
         return true
     }
 
+    private func isCurrent(_ context: ExecutionContext) -> Bool {
+        context.generation == commandGeneration && context.sessionID == sessionID
+    }
+
     private func record(command: String, outcome: String, succeeded: Bool,
                         source: String, latencyMs: Int? = nil,
                         sttMs: Int? = nil, networkMs: Int? = nil) {
-        history.insert(ControlHistoryEntry(
+        ControlHistoryStore.append(ControlHistoryEntry(
             id: UUID(), date: Date(), command: command,
             outcome: outcome, succeeded: succeeded,
             latencyMs: latencyMs, source: source,
-            sttMs: sttMs, networkMs: networkMs), at: 0)
-        ControlHistoryStore.save(history)
-        history = ControlHistoryStore.load()
+            sttMs: sttMs, networkMs: networkMs))
+        history = ControlHistoryStore.snapshot()
     }
 
     private func note(_ line: String) {
@@ -497,9 +649,13 @@ final class ControlSession: ObservableObject {
 
     private func speak(_ text: String) async {
         guard ControlPrefs.ttsEnabled else { return }
-        speech.pauseCapture()
+        speech.pauseCapture(reason: .tts)
         await ControlVoiceFeedback.shared.speak(text)
-        if continuousActive { speech.resumeCapture() }
+        if continuousActive { speech.resumeCapture(reason: .tts) }
+    }
+
+    private func setIdleTimerDisabled(_ disabled: Bool) {
+        UIApplication.shared.isIdleTimerDisabled = disabled
     }
 
     nonisolated static func friendly(_ error: Error) -> String {

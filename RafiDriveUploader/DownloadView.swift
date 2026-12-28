@@ -1030,6 +1030,7 @@ final class BrowserModel: ObservableObject {
     private var progressObservation: NSKeyValueObservation?
     private var urlObservation: NSKeyValueObservation?
     private var lastScannedURL: URL?
+    private var rescanTask: Task<Void, Never>?
 
     init() {
         let config = WKWebViewConfiguration()
@@ -1063,8 +1064,13 @@ final class BrowserModel: ObservableObject {
                 guard let self, view.url != self.lastScannedURL else { return }
                 self.lastScannedURL = view.url
                 self.syncState()
-                try? await Task.sleep(nanoseconds: 900_000_000)
-                if view.url == self.lastScannedURL { self.scanLinks() }
+                self.rescanTask?.cancel()
+                let captured = view.url
+                self.rescanTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 900_000_000)
+                    guard !Task.isCancelled, captured == self.lastScannedURL else { return }
+                    self.scanLinks()
+                }
             }
         }
     }

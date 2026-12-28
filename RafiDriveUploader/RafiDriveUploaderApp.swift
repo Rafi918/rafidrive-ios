@@ -9,6 +9,7 @@ struct RafiDriveUploaderApp: App {
     @StateObject private var engine = UploadEngine.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var locked = AutoBackupStore.biometricLock
+    @State private var obscured = false
     @StateObject private var control = ControlSession.shared
     @State private var selectedTab = 0
 
@@ -51,6 +52,11 @@ struct RafiDriveUploaderApp: App {
                 .environment(\.layoutDirection, .rightToLeft)
                 .environment(\.locale, Locale(identifier: "ar"))
                 .tint(Color.rafiViolet)
+                .overlay {
+                    if obscured {
+                        Color.black.ignoresSafeArea()
+                    }
+                }
                 .onOpenURL { url in
                     if url.scheme == "rafidrive", url.host == "control" {
                         Task { @MainActor in
@@ -66,11 +72,18 @@ struct RafiDriveUploaderApp: App {
                         engine.resumeQueue()
                         DownloadEngine.shared.drainSharedURLs()
                         Task { await engine.refreshConnection() }
+                    } else if phase == .inactive {
+                        if AutoBackupStore.biometricLock { obscured = true }
                     } else if phase == .background {
                         DownloadEngine.shared.handleEnterBackground()
                         AppDelegate.scheduleRefresh()
-                        if AutoBackupStore.biometricLock { locked = true }
+                        if AutoBackupStore.biometricLock {
+                            locked = true
+                            obscured = true
+                            ControlSession.shared.lockInterrupted()
+                        }
                     }
+                    if phase == .active { obscured = false }
                 }
         }
     }
@@ -111,7 +124,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                      handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
         switch identifier {
-        case SharedConstants.backgroundSessionID:
+        case SharedConstants.backgroundSessionID,
+             SharedConstants.backgroundSessionID + ".share":
             UploadEngine.shared.backgroundCompletionHandler = completionHandler
         case DownloadEngine.sessionID:
             DownloadEngine.shared.backgroundCompletionHandler = completionHandler

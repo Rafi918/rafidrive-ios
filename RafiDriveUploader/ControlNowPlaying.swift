@@ -9,8 +9,14 @@ final class ControlNowPlaying {
     static let shared = ControlNowPlaying()
 
     private var active = false
+    var onPlay: (() -> Void)?
+    var onPause: (() -> Void)?
     var onToggle: (() -> Void)?
     var onStop: (() -> Void)?
+    private var playTarget: Any?
+    private var pauseTarget: Any?
+    private var toggleTarget: Any?
+    private var stopTarget: Any?
 
     private init() {}
 
@@ -25,19 +31,19 @@ final class ControlNowPlaying {
         center.pauseCommand.isEnabled = true
         center.togglePlayPauseCommand.isEnabled = true
         center.stopCommand.isEnabled = true
-        center.playCommand.addTarget { [weak self] _ in
+        playTarget = center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.onPlay?() }
+            return .success
+        }
+        pauseTarget = center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.onPause?() }
+            return .success
+        }
+        toggleTarget = center.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.onToggle?() }
             return .success
         }
-        center.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onToggle?() }
-            return .success
-        }
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onToggle?() }
-            return .success
-        }
-        center.stopCommand.addTarget { [weak self] _ in
+        stopTarget = center.stopCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.onStop?() }
             return .success
         }
@@ -48,11 +54,17 @@ final class ControlNowPlaying {
         guard active else { return }
         active = false
         let center = MPRemoteCommandCenter.shared()
-        center.playCommand.removeTarget(nil)
-        center.pauseCommand.removeTarget(nil)
-        center.togglePlayPauseCommand.removeTarget(nil)
-        center.stopCommand.removeTarget(nil)
+        if let playTarget { center.playCommand.removeTarget(playTarget) }
+        if let pauseTarget { center.pauseCommand.removeTarget(pauseTarget) }
+        if let toggleTarget { center.togglePlayPauseCommand.removeTarget(toggleTarget) }
+        if let stopTarget { center.stopCommand.removeTarget(stopTarget) }
+        playTarget = nil
+        pauseTarget = nil
+        toggleTarget = nil
+        stopTarget = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        onPlay = nil
+        onPause = nil
         onToggle = nil
         onStop = nil
     }
@@ -63,6 +75,7 @@ final class ControlNowPlaying {
             MPMediaItemPropertyTitle: listening ? "تحكم — يسمعك" : "تحكم — متوقف",
             MPMediaItemPropertyArtist: "RafiDrive",
             MPNowPlayingInfoPropertyIsLiveStream: true,
+            MPNowPlayingInfoPropertyPlaybackRate: listening ? 1.0 : 0.0,
         ]
     }
 }
