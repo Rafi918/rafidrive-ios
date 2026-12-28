@@ -125,3 +125,5 @@ inspected line by line before adoption.
   `id` so a lost response can be safely retried end-to-end.
 
 <!-- ci retrigger 2026-12-28: runner capacity failure -->
+
+<!-- ci retrigger 2026-12-28 runner capacity -->
