@@ -123,3 +123,5 @@ inspected line by line before adoption.
   «الأمر بالانتظار» instead of «تم».
 - Server follow-up (not this lane): dedupe executed commands by
   `id` so a lost response can be safely retried end-to-end.
+
+<!-- ci retrigger 2026-12-28: runner capacity failure -->
