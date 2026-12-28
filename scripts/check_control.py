@@ -74,6 +74,32 @@ check("groq image data-uri only",
 check("control tab wired",
       "ControlView()" in read(APP / "RafiDriveUploaderApp.swift"))
 
+# Continuous mode + retry invariants (2026-12-27 lane A)
+check("continuous 1.4s silence segmentation",
+      "deadline: .now() + 1.4" in all_swift
+      and "onUtterance" in all_swift)
+check("continuous stop words + normalization",
+      all(w in all_swift for w in ["كافي", "خلص", "انتهى"])
+      and "isStopCommand" in all_swift)
+check("continuous 30s silence watchdog",
+      "30_000_000_000" in all_swift and "armSilenceWatchdog" in all_swift)
+check("continuous button copy",
+      "وضع مستمر: احجي وينفّذ" in all_swift)
+check("no transcript dedupe (repeat command emits twice)",
+      "lastEmitted" not in all_swift)
+check("idempotency key per command, stable across retries",
+      '"id": key' in all_swift and '"idempotency_key": key' in all_swift)
+check("retry never duplicates a possibly-executed command",
+      "neverDuplicate" in all_swift and "unknownOutcome" in all_swift
+      and "preConnectCodes" in all_swift)
+check("no raw status code / system string in UI",
+      "رد الخادم \\(" not in all_swift
+      and "error.localizedDescription" not in all_swift)
+check("deferred queue line is honest, not تم",
+      "الأمر بالانتظار" in all_swift)
+check("retry status in Arabic",
+      "يعيد المحاولة" in all_swift)
+
 # Signing surface untouched (hashes recorded 2026-12-27 pre-merge)
 expected = {
     "RafiDriveUploader/RafiDriveUploader.entitlements":

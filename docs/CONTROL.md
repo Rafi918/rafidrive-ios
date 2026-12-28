@@ -95,3 +95,31 @@ inspected line by line before adoption.
 
 <!-- build trigger 2026-12-27: run 29 cancelled in queue, no runner assigned -->
 <!-- build trigger retry 2: run 30 also cancelled in queue -->
+
+## Continuous mode + client retry (2026-12-27, lane A)
+
+- «وضع مستمر: احجي وينفّذ» button in the تحكم tab: on-device ar-SA
+  recognition, each utterance emitted after 1.4s of silence,
+  recognition restarts immediately, commands execute serially while
+  listening continues. Stop words كافي/خلص/خلاص/انتهى (punctuation-
+  and diacritic-tolerant, short-utterance match so a command merely
+  containing خلص still runs), 30s silence watchdog reset by live
+  speech and by execution end, haptic ack (heard/done/failed),
+  queued commands dropped on stop, repeat of the same command emits
+  again (no transcript dedupe), generation-guarded recognition
+  callbacks, delayed restart instead of a tight error loop.
+- Client retry (`ControlAPIClient`): one idempotency key per
+  command/confirm (`id` + `idempotency_key`, byte-identical body
+  across retries), backoff 0.8s/2s + jitter, capped Retry-After,
+  Arabic «يعيد المحاولة» status. A command retries ONLY when it
+  provably never executed (pre-connect failure or 429 rejected
+  pre-dispatch) because server dedupe currently covers only its
+  offline queue; timeout/drop-after-send is never retried and says
+  «يمكن الأمر تنفّذ — تأكد قبل ما تعيده». Warmup (idempotent,
+  single-flight server-side) retries any transient failure incl.
+  502/503/504. Pairing retries only pre-connect/429 (code single-use).
+- No raw codes in UI: HTTP status numbers and non-Arabic server
+  strings are mapped to plain Iraqi Arabic; 202 deferred shows
+  «الأمر بالانتظار» instead of «تم».
+- Server follow-up (not this lane): dedupe executed commands by
+  `id` so a lost response can be safely retried end-to-end.

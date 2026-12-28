@@ -5,12 +5,25 @@ import Foundation
 /// Contract (server side is lane 1/2 work; this client is tolerant of
 /// extra fields and missing optionals):
 ///   POST {base}/control/warmup   {session_id, source}
-///   POST {base}/control/command  {session_id, source, text, explicit}
-///   POST {base}/control/confirm  {session_id, confirmation_id, approved}
+///   POST {base}/control/command  {session_id, source, text, explicit, id}
+///   POST {base}/control/confirm  {session_id, confirmation_id, approved, id}
 ///   Authorization: Bearer <scoped token from Keychain>
-/// Response JSON: {status, message?, confirmation?{id,kind,recipient,text}}
+/// Response JSON: {ok, message?, deferred?, result?, confirmation?}
 /// `explicit: true` tells the server the command is Rafi's own words,
 /// so named send/post/delete actions run without a confirmation gate.
+///
+/// Retry policy (2026-12-27): every command/confirm carries ONE
+/// idempotency key (`id`, the field the server reads, plus
+/// `idempotency_key` for forward compatibility) that stays identical
+/// across its retries. The server currently dedupes that key only in
+/// its offline queue, NOT for already-executed commands, so this
+/// client retries a command ONLY when it provably never reached
+/// execution: connection never established (no route / DNS / refused
+/// / TLS handshake) or HTTP 429 (rejected before dispatch). A timeout
+/// or a drop after sending may mean the command already ran — that is
+/// never retried; Rafi gets one plain Arabic line saying so. Warmup
+/// is idempotent server-side (single-flight coalesce), so it retries
+/// on any transient failure.
 struct ControlAPIClient {
     enum APIError: LocalizedError {
         case notConfigured
@@ -18,6 +31,7 @@ struct ControlAPIClient {
         case commandTooLong
         case http(Int, String)
         case transport(String)
+        case unknownOutcome
 
         var errorDescription: String? {
             switch self {
@@ -28,9 +42,30 @@ struct ControlAPIClient {
             case .commandTooLong:
                 return "الأمر طويل جداً"
             case .http(let code, let body):
-                return body.isEmpty ? "رد الخادم \(code)" : body
+                // Never a raw status code or raw server string in
+                // the UI: Arabic server line if there is one,
+                // otherwise a plain Arabic mapping.
+                if let line = ControlAPIClient.arabicLine(body) {
+                    return line
+                }
+                switch code {
+                case 401, 403:
+                    return "الاقتران ما عاد صالح، اقترن من جديد من الإعدادات"
+                case 404:
+                    return "رابط التحكم ما يوصل للخدمة، تأكد من الرابط"
+                case 408, 504:
+                    return "طوّل الرد، يمكن الأمر تنفّذ — تأكد قبل ما تعيده"
+                case 413:
+                    return "الأمر طويل جداً"
+                case 429:
+                    return "طلبات هواي بسرعة، انتظر شوية وجرّب مرة ثانية"
+                default:
+                    return "تعذّر التنفيذ، جرّب مرة ثانية"
+                }
             case .transport(let message):
                 return message
+            case .unknownOutcome:
+                return "انقطع الاتصال ويا الخادم، يمكن الأمر تنفّذ — تأكد قبل ما تعيده"
             }
         }
     }
@@ -40,6 +75,7 @@ struct ControlAPIClient {
         let error: String?
         let status: String?
         let message: String?
+        let deferred: Bool?
         let result: ResultPayload?
         let confirmation: ConfirmationPayload?
 
@@ -52,17 +88,29 @@ struct ControlAPIClient {
         }
 
         /// Server said the command itself failed (scoped API shape
-        /// {ok,result:{ok,status}}): never report that as success.
+        /// {ok,result:{ok,status}}): never report that as success,
+        /// and never echo a raw English/code string into the UI.
         var failureLine: String? {
-            if ok == false { return error ?? "تعذّر التنفيذ" }
+            if ok == false {
+                return ControlAPIClient.arabicLine(error)
+                    ?? "تعذّر التنفيذ، جرّب مرة ثانية"
+            }
             if result?.ok == false {
-                return result?.message ?? result?.error ?? "تعذّر التنفيذ"
+                return ControlAPIClient.arabicLine(result?.message)
+                    ?? ControlAPIClient.arabicLine(result?.error)
+                    ?? "تعذّر التنفيذ، جرّب مرة ثانية"
             }
             return nil
         }
 
         var displayLine: String {
-            message ?? result?.message ?? result?.answer ?? "تم"
+            if deferred == true {
+                return "التلفون مو متاح هسه، الأمر بالانتظار وينفّذ من يرجع"
+            }
+            return ControlAPIClient.arabicLine(message)
+                ?? ControlAPIClient.arabicLine(result?.message)
+                ?? ControlAPIClient.arabicLine(result?.answer)
+                ?? "تم"
         }
 
         struct ConfirmationPayload: Decodable {
@@ -81,6 +129,18 @@ struct ControlAPIClient {
                 recipient: confirmation.recipient ?? "",
                 text: confirmation.text ?? "")
         }
+    }
+
+    /// A server string reaches the UI only if it is actually Arabic
+    /// prose; codes/English internals become a plain fallback.
+    static func arabicLine(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.unicodeScalars.contains(where: {
+                  (0x0600...0x06FF).contains($0.value)
+              }) else { return nil }
+        return String(trimmed.prefix(300))
     }
 
     private let session: URLSession
@@ -112,8 +172,67 @@ struct ControlAPIClient {
         }
     }
 
+    // MARK: - Retry classification
+
+    private enum RetryPolicy {
+        /// Safe to repeat wholesale (warmup coalesces server-side).
+        case idempotent
+        /// Repeat only if the request provably never executed.
+        case neverDuplicate
+    }
+
+    /// URLError codes where no HTTP request bytes can have reached
+    /// the server: no route, DNS failure, refused connection, or a
+    /// TLS handshake that never completed.
+    private static let preConnectCodes: Set<URLError.Code> = [
+        .notConnectedToInternet, .cannotFindHost, .dnsLookupFailed,
+        .cannotConnectToHost, .secureConnectionFailed,
+        .serverCertificateHasBadDate, .serverCertificateUntrusted,
+        .serverCertificateHasUnknownRoot,
+        .serverCertificateNotYetValid, .clientCertificateRejected,
+        .clientCertificateRequired,
+    ]
+
+    private static func isRetryable(_ error: Error,
+                                    policy: RetryPolicy) -> Bool {
+        if error is CancellationError { return false }
+        if error is RetryAfterError { return true } // 429, pre-dispatch
+        if error is DecodingError { return policy == .idempotent }
+        if let urlError = error as? URLError {
+            if urlError.code == .cancelled { return false }
+            if preConnectCodes.contains(urlError.code) { return true }
+            // Timed out / connection lost after sending: the command
+            // may already have executed. Only warmup may repeat.
+            return policy == .idempotent
+        }
+        if let apiError = error as? APIError,
+           case .http(let code, _) = apiError {
+            if code == 429 { return true } // rejected pre-dispatch
+            if policy == .idempotent {
+                return [502, 503, 504].contains(code)
+            }
+            return false
+        }
+        return false
+    }
+
+    /// Backoff before attempt 2 / 3, honouring a capped Retry-After.
+    private static func retryDelay(attempt: Int,
+                                   retryAfter: TimeInterval?) -> TimeInterval {
+        let base: TimeInterval = attempt <= 1 ? 0.8 : 2.0
+        let jitter = Double.random(in: 0...0.3)
+        if let retryAfter {
+            return min(max(base, retryAfter), 8) + jitter
+        }
+        return base + jitter
+    }
+
+    // MARK: - Pairing
+
     /// One-time 6-digit pairing code -> scoped token. The token
     /// itself never travels through chat; Rafi types only the code.
+    /// Retried only when the code provably never reached the server
+    /// (pre-connect failure / 429): a consumed code is never resent.
     static func pair(base: String, code: String) async throws -> String {
         let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
         guard let url = URL(string: "\(trimmed)/control/pair") else {
@@ -126,46 +245,90 @@ struct ControlAPIClient {
         request.httpBody = try JSONSerialization.data(
             withJSONObject: ["code": code])
         let client = ControlAPIClient()
-        let (data, response) = try await client.session.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        struct PairBody: Decodable { let ok: Bool?; let token: String?
-                                     let error: String? }
-        let body = try? JSONDecoder().decode(PairBody.self, from: data)
-        guard status == 200, let token = body?.token,
-              ControlEndpointValidator.isValidToken(token) else {
-            throw APIError.http(status, body?.error ?? "رمز الاقتران غير صالح")
+        var attempt = 0
+        while true {
+            attempt += 1
+            do {
+                let (data, response) = try await client.session
+                    .data(for: request)
+                let status = (response as? HTTPURLResponse)?
+                    .statusCode ?? 0
+                struct PairBody: Decodable { let ok: Bool?
+                                             let token: String?
+                                             let error: String? }
+                let body = try? JSONDecoder().decode(PairBody.self,
+                                                     from: data)
+                if status == 429, attempt < 3 {
+                    try await Task.sleep(nanoseconds: UInt64(
+                        retryDelay(attempt: attempt,
+                                   retryAfter: nil) * 1_000_000_000))
+                    continue
+                }
+                guard status == 200, let token = body?.token,
+                      ControlEndpointValidator.isValidToken(token) else {
+                    throw APIError.http(
+                        status,
+                        arabicLine(body?.error)
+                            ?? "رمز الاقتران غير صالح")
+                }
+                return token
+            } catch let error as APIError {
+                throw error
+            } catch {
+                if attempt < 3,
+                   isRetryable(error, policy: .neverDuplicate) {
+                    try await Task.sleep(nanoseconds: UInt64(
+                        retryDelay(attempt: attempt,
+                                   retryAfter: nil) * 1_000_000_000))
+                    continue
+                }
+                if error is CancellationError { throw error }
+                throw APIError.transport(
+                    "ما گدرت أوصل لخادم التحكم، تأكد من الواي فاي والرابط")
+            }
         }
-        return token
     }
 
-    func warmup(sessionID: String, source: String) async throws -> Response {
+    // MARK: - Endpoints
+
+    func warmup(sessionID: String, source: String,
+                onRetry: ((Int) -> Void)? = nil) async throws -> Response {
         try await post(path: "control/warmup",
                        body: ["session_id": sessionID, "source": source],
-                       timeout: 20)
+                       timeout: 20, policy: .idempotent, onRetry: onRetry)
     }
 
-    func command(sessionID: String, source: String,
-                 text: String) async throws -> Response {
+    func command(sessionID: String, source: String, text: String,
+                 onRetry: ((Int) -> Void)? = nil) async throws -> Response {
         guard text.count <= 2000 else { throw APIError.commandTooLong }
+        // One key per command, identical across its retries.
+        let key = UUID().uuidString
         return try await post(path: "control/command",
                        body: ["session_id": sessionID, "source": source,
-                              "text": text, "explicit": true],
-                       timeout: 120)
+                              "text": text, "explicit": true,
+                              "id": key, "idempotency_key": key],
+                       timeout: 120, policy: .neverDuplicate,
+                       onRetry: onRetry)
     }
 
     func confirm(sessionID: String, confirmationID: String,
-                 approved: Bool) async throws -> Response {
-        try await post(path: "control/confirm",
+                 approved: Bool,
+                 onRetry: ((Int) -> Void)? = nil) async throws -> Response {
+        let key = UUID().uuidString
+        return try await post(path: "control/confirm",
                        body: ["session_id": sessionID,
                               "confirmation_id": confirmationID,
-                              "approved": approved],
-                       timeout: 60)
+                              "approved": approved,
+                              "id": key, "idempotency_key": key],
+                       timeout: 60, policy: .neverDuplicate,
+                       onRetry: onRetry)
     }
 
     // MARK: - Transport
 
     private func post(path: String, body: [String: Any],
-                      timeout: TimeInterval) async throws -> Response {
+                      timeout: TimeInterval, policy: RetryPolicy,
+                      onRetry: ((Int) -> Void)?) async throws -> Response {
         guard ControlKeychain.isConfigured,
               let base = ControlKeychain.baseURL,
               ControlEndpointValidator.isValidBaseURL(base),
@@ -181,35 +344,99 @@ struct ControlAPIClient {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        // Serialized once: every retry sends byte-identical body,
+        // same idempotency key included.
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        do {
-            let (data, response) = try await session.data(for: request)
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard data.count <= 262_144 else {
-                throw APIError.transport("رد الخادم كبير جداً")
+
+        var attempt = 0
+        while true {
+            attempt += 1
+            do {
+                return try await perform(request)
+            } catch {
+                if Task.isCancelled || error is CancellationError {
+                    throw CancellationError()
+                }
+                guard attempt < 3,
+                      Self.isRetryable(error, policy: policy) else {
+                    throw Self.finalError(error, policy: policy)
+                }
+                onRetry?(attempt)
+                let retryAfter = (error as? RetryAfterError)?.seconds
+                try await Task.sleep(nanoseconds: UInt64(
+                    Self.retryDelay(attempt: attempt,
+                                    retryAfter: retryAfter)
+                        * 1_000_000_000))
             }
-            if !(200..<300).contains(code) {
-                // Only the server's structured error field is shown;
-                // raw bodies are never echoed into the UI.
-                struct ErrorBody: Decodable { let error: String? }
-                let parsed = try? JSONDecoder().decode(
-                    ErrorBody.self, from: data)
-                throw APIError.http(code, parsed?.error ?? "")
-            }
-            if data.isEmpty {
-                return Response(ok: true, error: nil, status: "ok",
-                                message: nil, result: nil,
-                                confirmation: nil)
-            }
-            let decoded = try JSONDecoder().decode(Response.self, from: data)
-            if let failure = decoded.failureLine {
-                throw APIError.http(code, failure)
-            }
-            return decoded
-        } catch let error as APIError {
-            throw error
-        } catch {
-            throw APIError.transport("تعذّر الاتصال بخادم التحكم")
         }
+    }
+
+    /// Carries Retry-After out of perform() without surfacing in UI.
+    private struct RetryAfterError: Error {
+        let seconds: TimeInterval?
+        let underlying: APIError
+    }
+
+    private func perform(_ request: URLRequest) async throws -> Response {
+        let (data, response) = try await session.data(for: request)
+        let http = response as? HTTPURLResponse
+        let code = http?.statusCode ?? 0
+        guard data.count <= 262_144 else {
+            throw APIError.transport("رد الخادم كبير جداً")
+        }
+        if !(200..<300).contains(code) {
+            // Only the server's structured error field is read;
+            // raw bodies are never echoed into the UI.
+            struct ErrorBody: Decodable { let error: String?
+                                          let message: String? }
+            let parsed = try? JSONDecoder().decode(
+                ErrorBody.self, from: data)
+            let apiError = APIError.http(
+                code, Self.arabicLine(parsed?.message)
+                    ?? Self.arabicLine(parsed?.error) ?? "")
+            if code == 429 {
+                let header = http?.value(forHTTPHeaderField: "Retry-After")
+                throw RetryAfterError(
+                    seconds: header.flatMap { TimeInterval($0) },
+                    underlying: apiError)
+            }
+            throw apiError
+        }
+        if data.isEmpty {
+            return Response(ok: true, error: nil, status: "ok",
+                            message: nil, deferred: nil, result: nil,
+                            confirmation: nil)
+        }
+        let decoded = try JSONDecoder().decode(Response.self, from: data)
+        if let failure = decoded.failureLine {
+            throw APIError.http(code, failure)
+        }
+        return decoded
+    }
+
+    /// Maps an exhausted/non-retryable failure to its Arabic line.
+    /// A command that may have executed says exactly that.
+    private static func finalError(_ error: Error,
+                                   policy: RetryPolicy) -> Error {
+        if let retryAfter = error as? RetryAfterError {
+            return retryAfter.underlying
+        }
+        if let apiError = error as? APIError { return apiError }
+        if let urlError = error as? URLError {
+            if preConnectCodes.contains(urlError.code) {
+                return APIError.transport(
+                    "ما گدرت أوصل لخادم التحكم، تأكد من الواي فاي والرابط")
+            }
+            if policy == .neverDuplicate {
+                return APIError.unknownOutcome
+            }
+            return APIError.transport(
+                "تعذّر الاتصال بخادم التحكم، جرّب مرة ثانية")
+        }
+        // Decode failure etc.: a response arrived, so a command may
+        // have executed; never claim it simply failed.
+        return policy == .neverDuplicate
+            ? APIError.unknownOutcome
+            : APIError.transport("تعذّر الاتصال بخادم التحكم، جرّب مرة ثانية")
     }
 }

@@ -170,6 +170,7 @@ enum ControlSessionState: Equatable {
     case warming
     case listening
     case sending
+    case retrying
     case done(String)
     case failed(String)
 
@@ -179,6 +180,7 @@ enum ControlSessionState: Equatable {
         case .warming: return "يجهّز…"
         case .listening: return "يسمعك…"
         case .sending: return "ينفّذ…"
+        case .retrying: return "الاتصال متقطع، يعيد المحاولة…"
         case .done: return "تم"
         case .failed: return "تعذّر"
         }
@@ -186,7 +188,7 @@ enum ControlSessionState: Equatable {
 
     var isBusy: Bool {
         switch self {
-        case .warming, .listening, .sending:
+        case .warming, .listening, .sending, .retrying:
             return true
         case .idle, .done, .failed:
             return false

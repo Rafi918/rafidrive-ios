@@ -52,7 +52,11 @@ struct ControlView: View {
                 }
             }
             .onChange(of: speech.isListening) { _, listening in
-                if listening { session.warmup(source: "tab") }
+                // Continuous mode warms up once itself; a second
+                // warmup here would churn the session mid-loop.
+                if listening, !session.continuousActive {
+                    session.warmup(source: "tab")
+                }
             }
         }
     }
@@ -81,7 +85,11 @@ struct ControlView: View {
             Spacer()
             if session.state.isBusy {
                 Button("إيقاف", role: .destructive) {
-                    speech.cancel()
+                    if session.continuousActive {
+                        session.stopContinuous(speech: speech)
+                    } else {
+                        speech.cancel()
+                    }
                     session.stop()
                 }
                 .font(.footnote.weight(.bold))
@@ -94,12 +102,16 @@ struct ControlView: View {
     }
 
     private var statusText: String {
-        if speech.isListening { return "يسمعك…" }
         switch session.state {
         case .done(let message), .failed(let message):
             return message
-        default:
+        case .sending, .retrying:
+            // Execution/retry outranks "يسمعك" so the result of the
+            // loop is never hidden behind the listening label.
             return session.state.arabicLabel
+        default:
+            return speech.isListening
+                ? "يسمعك…" : session.state.arabicLabel
         }
     }
 
@@ -107,7 +119,7 @@ struct ControlView: View {
         if speech.isListening { return .rafiPink }
         switch session.state {
         case .idle, .done: return .rafiCyan
-        case .warming, .sending, .listening: return .orange
+        case .warming, .sending, .listening, .retrying: return .orange
         case .failed: return .red
         }
     }
@@ -150,12 +162,17 @@ struct ControlView: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in
-                    guard !pressing else { return }
+                    // Push-to-talk must not tear down the continuous
+                    // engine; its button owns stopping that mode.
+                    guard !pressing, !session.continuousActive else {
+                        return
+                    }
                     pressing = true
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     Task { await speech.start() }
                 }
                 .onEnded { _ in
+                    guard pressing else { return }
                     pressing = false
                     let command = speech.stop()
                     if !command.isEmpty {
@@ -401,6 +418,13 @@ struct ControlHelpView: View {
                         Text("٢. الإعدادات ← تسهيلات الاستخدام ← اللمس ← AssistiveTouch.")
                         Text("٣. خصّص «الضغط المطوّل» لتشغيل الاختصار. النقرة الواحدة تبقى كما هي.")
                         Text("أو كلّم سيري: «بدء التحكم في RafiDrive».")
+                    }
+                    Group {
+                        Text("وضع مستمر: احجي وينفّذ")
+                            .font(.headline)
+                        Text("فعّله واحجي أمراً أمراً، واصبر لحظة بين أمر وأمر — ينفّذ ويرجع يسمعك وحده.")
+                        Text("گول «كافي» أو «خلص» أو «انتهى» للإيقاف، ويوقف وحده بعد ٣٠ ثانية سكوت.")
+                        Text("إذا انقطع الاتصال قبل ما يوصل الأمر يعيد المحاولة وحده؛ وإذا يمكن الأمر تنفّذ يگلك تأكد وما يعيده.")
                     }
                     Group {
                         Text("ملاحظات")

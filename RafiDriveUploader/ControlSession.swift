@@ -21,8 +21,31 @@ final class ControlSession: ObservableObject {
     @Published private(set) var continuousActive = false
     private var silenceWatchdog: Task<Void, Never>?
     private var commandChain: Task<Void, Never>?
+    /// Bumped when continuous mode stops: commands still queued
+    /// behind a running one are dropped, never executed after كافي.
+    private var continuousGeneration = 0
     static let stopWords: Set<String> = [
-        "كافي", "خلص", "انتهى", "بس كافي", "وقف الاستماع", "إيقاف الاستماع"]
+        "كافي", "خلص", "خلاص", "انتهى", "بس كافي", "بس خلص",
+        "كافي خلص", "وقف الاستماع", "إيقاف الاستماع", "وقف"]
+
+    /// ASR output is never clean: strip punctuation/diacritics and
+    /// match a stop word as the whole (short) utterance, so
+    /// «كافي.» or «بس كافي» stop, but a real command that merely
+    /// contains خلص mid-sentence still executes.
+    static func isStopCommand(_ raw: String) -> Bool {
+        let scalars = raw.unicodeScalars.filter {
+            !(0x064B...0x0652).contains($0.value) && $0.value != 0x0640
+        }
+        let cleaned = String(String.UnicodeScalarView(scalars))
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if stopWords.contains(cleaned) { return true }
+        let words = cleaned.split(separator: " ").map(String.init)
+        guard words.count <= 3, let first = words.first,
+              let last = words.last else { return false }
+        return stopWords.contains(first) || stopWords.contains(last)
+    }
 
     private init() {}
 
@@ -64,7 +87,14 @@ final class ControlSession: ObservableObject {
         workTask = Task {
             do {
                 let response = try await client.command(
-                    sessionID: id, source: source, text: command)
+                    sessionID: id, source: source, text: command,
+                    onRetry: { [weak self] _ in
+                        Task { @MainActor in
+                            if self?.state == .sending {
+                                self?.state = .retrying
+                            }
+                        }
+                    })
                 guard !Task.isCancelled else { return }
                 await handle(response, command: command)
             } catch {
@@ -104,39 +134,74 @@ final class ControlSession: ObservableObject {
     }
 
     /// Continuous session: warmup once, then listen -> execute ->
-    /// listen until a stop word or 30s of silence. Each command
-    /// acked with a haptic + the Arabic result line.
+    /// listen until a stop word or 30s of silence. Commands chain
+    /// serially while recognition keeps running; each is acked with
+    /// a haptic (heard / done / failed) + the Arabic result line.
     func startContinuous(speech: ControlSpeech) {
         guard !continuousActive else { return }
+        guard ControlKeychain.isConfigured else {
+            state = .failed("افتح إعدادات التحكم وأدخل الرابط والتوكن أولاً")
+            return
+        }
         continuousActive = true
+        continuousGeneration += 1
+        let generation = continuousGeneration
         warmup(source: "continuous")
+        speech.onActivity = { [weak self, weak speech] in
+            guard let self, let speech else { return }
+            self.armSilenceWatchdog(speech: speech)
+        }
         speech.onUtterance = { [weak self, weak speech] text in
             guard let self, let speech else { return }
             let clean = text.trimmingCharacters(
                 in: .whitespacesAndNewlines)
-            if Self.stopWords.contains(clean) {
+            if Self.isStopCommand(clean) {
                 self.stopContinuous(speech: speech)
                 self.state = .done("تمام، وقفت الاستماع")
+                UINotificationFeedbackGenerator()
+                    .notificationOccurred(.success)
                 return
             }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             self.armSilenceWatchdog(speech: speech)
             let previous = self.commandChain
             self.commandChain = Task { @MainActor in
                 await previous?.value
-                await self.sendAndWait(command: clean,
-                                       source: "continuous")
-                UINotificationFeedbackGenerator()
-                    .notificationOccurred(.success)
+                guard self.continuousActive,
+                      generation == self.continuousGeneration else {
+                    return
+                }
+                let succeeded = await self.sendAndWait(
+                    command: clean, source: "continuous")
+                UINotificationFeedbackGenerator().notificationOccurred(
+                    succeeded ? .success : .error)
+                // 30s of silence is measured from the end of
+                // execution too: a long command must not eat the
+                // whole window and stop the loop mid-conversation.
+                if self.continuousActive {
+                    self.armSilenceWatchdog(speech: speech)
+                }
             }
         }
         armSilenceWatchdog(speech: speech)
-        Task { await speech.startContinuous() }
+        Task { @MainActor in
+            await speech.startContinuous()
+            if continuousActive, !speech.isListening {
+                // Permission/recognizer failure: never leave a
+                // phantom "active" loop that hears nothing.
+                stopContinuous(speech: speech)
+                state = .failed(speech.errorText
+                    ?? "تعذّر تشغيل الاستماع — اكتب الأمر")
+            }
+        }
     }
 
     func stopContinuous(speech: ControlSpeech) {
         continuousActive = false
+        continuousGeneration += 1
         silenceWatchdog?.cancel()
         speech.onUtterance = nil
+        speech.onActivity = nil
         speech.stopContinuous()
     }
 
@@ -151,20 +216,31 @@ final class ControlSession: ObservableObject {
         }
     }
 
-    func sendAndWait(command raw: String, source: String) async {
+    @discardableResult
+    func sendAndWait(command raw: String, source: String) async -> Bool {
         let command = raw.trimmingCharacters(
             in: .whitespacesAndNewlines)
-        guard !command.isEmpty else { return }
+        guard !command.isEmpty else { return false }
         lastCommand = command
         state = .sending
         do {
             let response = try await client.command(
-                sessionID: sessionID, source: source, text: command)
+                sessionID: sessionID, source: source, text: command,
+                onRetry: { [weak self] _ in
+                    Task { @MainActor in
+                        if self?.state == .sending {
+                            self?.state = .retrying
+                        }
+                    }
+                })
             await handle(response, command: command)
+            return true
         } catch {
+            if error is CancellationError { return false }
             record(command: command, outcome: Self.friendly(error),
                    succeeded: false)
             state = .failed(Self.friendly(error))
+            return false
         }
     }
 
@@ -208,7 +284,10 @@ final class ControlSession: ObservableObject {
     }
 
     private static func friendly(_ error: Error) -> String {
-        (error as? LocalizedError)?.errorDescription
-            ?? error.localizedDescription
+        if error is CancellationError { return "توقف" }
+        // Only our own Arabic lines reach the UI; a raw system or
+        // server string (English, codes) never does.
+        return (error as? ControlAPIClient.APIError)?.errorDescription
+            ?? "تعذّر التنفيذ، جرّب مرة ثانية"
     }
 }
