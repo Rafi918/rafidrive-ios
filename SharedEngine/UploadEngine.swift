@@ -974,9 +974,7 @@ final class UploadEngine: NSObject, ObservableObject {
             $0.errorMessage = nil
         }
         deleteLocalFiles(for: item)
-        if let assetID = item.sourceAssetID {
-            BackupAssetStore.markCompleted(assetID)
-        }
+        completeBackupAssetIfReady(item)
         activeItemIDs.remove(itemID)
         gateOverrides.remove(itemID)
         lastProgressAt[itemID] = nil
@@ -1062,9 +1060,7 @@ final class UploadEngine: NSObject, ObservableObject {
             $0.serverJobID = nil
         }
         deleteLocalFiles(for: item)
-        if let assetID = item.sourceAssetID {
-            BackupAssetStore.markCompleted(assetID)
-        }
+        completeBackupAssetIfReady(item)
         activeItemIDs.remove(itemID)
         if let hash = item.contentHash {
             UploadedRegistry.record(hash: hash, name: item.name, size: item.size)
@@ -1226,6 +1222,20 @@ final class UploadEngine: NSObject, ObservableObject {
     private func updateItem(_ id: UUID, _ mutate: (inout UploadItem) -> Void) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         mutate(&items[index])
+    }
+
+    /// Live Photo backup enqueues the still AND the paired video
+    /// under the same PhotoKit id. Completing the first item must
+    /// not mark the asset done while its sibling is still queued.
+    private func completeBackupAssetIfReady(_ item: UploadItem) {
+        guard let assetID = item.sourceAssetID else { return }
+        let unfinished = items.contains {
+            $0.sourceAssetID == assetID
+                && $0.state != .done && $0.state != .duplicate
+        }
+        if !unfinished {
+            BackupAssetStore.markCompleted(assetID)
+        }
     }
 
     private func persist() { items = QueueStore.save(items) }
@@ -1502,7 +1512,7 @@ extension UploadEngine: URLSessionTaskDelegate, URLSessionDataDelegate {
                 message = apiError.localizedDescription
                 retryable = apiError.isRetryable
             } else {
-                message = error?.localizedDescription ?? "فشل الرفع"
+                message = error.map { APIClient.friendly($0) } ?? "فشل الرفع"
                 retryable = true
             }
             self.fail(meta.itemID, message: message, retryable: retryable)

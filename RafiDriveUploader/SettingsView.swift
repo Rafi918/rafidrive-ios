@@ -26,7 +26,7 @@ struct SettingsView: View {
 
     private var hasStoredToken: Bool { !(KeychainStore.appToken ?? "").isEmpty }
     private var canSave: Bool {
-        let urlOK = serverURL.hasPrefix("https://") || serverURL.hasPrefix("http://192.168.")
+        let urlOK = APIClient.isAllowedServerURL(serverURL)
         return urlOK && (hasStoredToken || !token.isEmpty)
     }
 

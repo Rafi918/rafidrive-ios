@@ -109,6 +109,25 @@ check("continuous interruption/route restart",
 check("silence timer only on changed transcript + utterance cap",
       "let changed = text != transcript" in all_swift
       and "utteranceStarted" in all_swift)
+check("audio tap format validated before install",
+      "format.sampleRate > 0" in all_swift
+      and "format.channelCount > 0" in all_swift)
+check("audio tap request guarded by lock",
+      "tapLock" in all_swift and "tapRequest" in all_swift)
+check("push-to-talk start cancelled if finger lifts early",
+      "startGeneration" in all_swift)
+check("stop words match whole utterance only",
+      "Whole-utterance only" in all_swift
+      and "stopWords.contains(first)" not in all_swift)
+check("session owns speech so lock screen cannot kill listening",
+      "let speech = ControlSpeech()" in all_swift)
+check("pairing validates URL and 6-digit code",
+      "isValidPairingCode" in all_swift
+      and "isValidBaseURL(trimmed)" in all_swift)
+check("IPv6 private-host check requires a colon",
+      'host.contains(":")' in all_swift)
+check("confirmation awaited before continuous success haptic",
+      "return await answerConfirmation" in all_swift)
 
 # Signing surface untouched (hashes recorded 2026-12-27 pre-merge)
 expected = {

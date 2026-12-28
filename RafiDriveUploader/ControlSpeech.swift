@@ -21,6 +21,12 @@ final class ControlSpeech: ObservableObject {
 
     private let audioEngine = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
+    /// Written on the main actor, read from the audio tap thread.
+    /// The lock is the only legal bridge: SFSpeech requests accept
+    /// `append` off-main, but swapping the request without a lock
+    /// races the tap.
+    private let tapLock = NSLock()
+    private var tapRequest: SFSpeechAudioBufferRecognitionRequest?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var autoStop: DispatchWorkItem?
@@ -36,11 +42,23 @@ final class ControlSpeech: ObservableObject {
     /// cancelled task can never overwrite the live transcript,
     /// re-arm timers, or spawn a second restart.
     private var generation = 0
+    /// Bumped on every start/stop so a slow permission prompt cannot
+    /// leave the mic running after the finger already lifted.
+    private var startGeneration = 0
+    private var starting = false
     private var observers: [NSObjectProtocol] = []
     /// When the current utterance's first words landed: hard cap so
     /// speaker bleed / partial revisions can never hold an
     /// utterance hostage past the silence window.
     private var utteranceStarted: Date?
+
+    deinit {
+        // Last-resort mic release if the owner disappears without
+        // teardown (should not happen now that ControlSession owns
+        // this object, but a stuck recording session is worse).
+        if audioEngine.isRunning { audioEngine.stop() }
+        audioEngine.inputNode.removeTap(onBus: 0)
+    }
 
     func requestPermissions() async -> Bool {
         let speechOK = await withCheckedContinuation { continuation in
@@ -69,10 +87,15 @@ final class ControlSpeech: ObservableObject {
     }
 
     func start() async {
-        guard !isListening else { return }
+        guard !isListening, !starting else { return }
+        starting = true
+        startGeneration += 1
+        let startGen = startGeneration
+        defer { starting = false }
         errorText = nil
         transcript = ""
         guard await requestPermissions() else { return }
+        guard startGen == startGeneration else { return }
 
         recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ar-SA"))
             ?? SFSpeechRecognizer(locale: Locale(identifier: "ar"))
@@ -88,39 +111,20 @@ final class ControlSpeech: ObservableObject {
             return
         }
 
-        let audioSession = AVAudioSession.sharedInstance()
         do {
-            // playAndRecord + voiceChat: continuous mode must keep
-            // listening AFTER a command foregrounds YouTube
-            // (RafiDrive backgrounds; with the `audio` background
-            // mode + an active record session iOS keeps us alive,
-            // voiceChat echo-cancels the video audio so the mic
-            // hears him, not the speaker). .record/.measurement
-            // died on backgrounding — «المستمر مو مستمر»
-            // (2026-12-28).
-            try audioSession.setCategory(
-                .playAndRecord, mode: .voiceChat,
-                options: [.duckOthers, .defaultToSpeaker,
-                          .allowBluetoothHFP])
-            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+            try configureSession()
         } catch {
             errorText = "تعذّر تشغيل الميكروفون"
             return
         }
         observeAudioSession()
 
-        let input = audioEngine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) {
-            [weak self] buffer, _ in
-            self?.request?.append(buffer)
-        }
-        audioEngine.prepare()
-        do {
-            try audioEngine.start()
-        } catch {
+        guard installTapAndStartEngine() else {
             errorText = "تعذّر تشغيل الميكروفون"
+            teardown()
+            return
+        }
+        guard startGen == startGeneration else {
             teardown()
             return
         }
@@ -140,18 +144,68 @@ final class ControlSpeech: ObservableObject {
         beginRecognition()
     }
 
+    /// playAndRecord + voiceChat: continuous mode must keep
+    /// listening AFTER a command foregrounds YouTube. Re-applied
+    /// after every interruption because iOS can drop the category.
+    private func configureSession() throws {
+        let audioSession = AVAudioSession.sharedInstance()
+        try audioSession.setCategory(
+            .playAndRecord, mode: .voiceChat,
+            options: [.duckOthers, .defaultToSpeaker,
+                      .allowBluetoothHFP])
+        try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+    }
+
+    /// Hardware format can be 0 Hz before the session is active, or
+    /// after a route change. Installing a tap with that format
+    /// raises an Objective-C exception Swift cannot catch.
+    private func installTapAndStartEngine() -> Bool {
+        let input = audioEngine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            return false
+        }
+        input.removeTap(onBus: 0)
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) {
+            [weak self] buffer, _ in
+            self?.appendTap(buffer)
+        }
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+            return audioEngine.isRunning
+        } catch {
+            return false
+        }
+    }
+
+    nonisolated private func appendTap(_ buffer: AVAudioPCMBuffer) {
+        tapLock.lock()
+        let request = tapRequest
+        tapLock.unlock()
+        request?.append(buffer)
+    }
+
+    private func setTapRequest(_ request: SFSpeechAudioBufferRecognitionRequest?) {
+        tapLock.lock()
+        tapRequest = request
+        tapLock.unlock()
+        self.request = request
+    }
+
     /// Starts one recognition task on the running engine. The tap
-    /// always appends to `self.request`, so swapping the request is
+    /// always appends to `tapRequest`, so swapping the request is
     /// enough to segment utterances without stopping the engine.
     private func beginRecognition() {
         guard let recognizer else { return }
         generation += 1
         let gen = generation
         task?.cancel()
+        request?.endAudio()
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.requiresOnDeviceRecognition = true
-        self.request = request
+        setTapRequest(request)
         task = recognizer.recognitionTask(with: request) {
             [weak self] result, error in
             Task { @MainActor in
@@ -196,6 +250,10 @@ final class ControlSpeech: ObservableObject {
                 scheduleRestart()
             }
         } else {
+            // Recognition ended while the finger may still be down.
+            // Keep the engine until stop()/cancel() so a late word
+            // is not lost, but drop the listening flag so the UI
+            // does not claim the recognizer is still live.
             isListening = false
         }
     }
@@ -255,7 +313,9 @@ final class ControlSpeech: ObservableObject {
                 let type = (note.userInfo?[
                     AVAudioSessionInterruptionTypeKey] as? UInt)
                     .flatMap(AVAudioSession.InterruptionType.init)
-                if type == .ended {
+                if type == .began {
+                    self.isListening = false
+                } else if type == .ended {
                     self.restartEngine()
                 }
             }
@@ -264,8 +324,9 @@ final class ControlSpeech: ObservableObject {
             forName: AVAudioSession.routeChangeNotification,
             object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.continuous,
-                      !self.audioEngine.isRunning else { return }
+                guard let self, self.continuous else { return }
+                // Rebuild even if the engine still claims to run:
+                // a route change can leave a tap on a dead format.
                 self.restartEngine()
             }
         })
@@ -277,24 +338,26 @@ final class ControlSpeech: ObservableObject {
                 self.restartEngine()
             }
         })
+        observers.append(center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.continuous else { return }
+                self.restartEngine()
+            }
+        })
     }
 
     private func restartEngine() {
         guard continuous else { return }
-        try? AVAudioSession.sharedInstance().setActive(
-            true, options: .notifyOthersOnDeactivation)
-        if !audioEngine.isRunning {
-            let input = audioEngine.inputNode
-            let format = input.outputFormat(forBus: 0)
-            input.removeTap(onBus: 0)
-            input.installTap(onBus: 0, bufferSize: 1024,
-                             format: format) { [weak self] buffer, _ in
-                self?.request?.append(buffer)
-            }
-            audioEngine.prepare()
-            try? audioEngine.start()
+        do {
+            try configureSession()
+        } catch {
+            scheduleRestart()
+            return
         }
-        if audioEngine.isRunning {
+        if audioEngine.isRunning { audioEngine.stop() }
+        if installTapAndStartEngine() {
             isListening = true
             beginRecognition()
         } else {
@@ -305,12 +368,14 @@ final class ControlSpeech: ObservableObject {
     /// Stops listening and returns the final transcript.
     @discardableResult
     func stop() -> String {
+        startGeneration += 1
         let final = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         teardown()
         return final
     }
 
     func cancel() {
+        startGeneration += 1
         transcript = ""
         teardown()
     }
@@ -333,7 +398,7 @@ final class ControlSpeech: ObservableObject {
         audioEngine.inputNode.removeTap(onBus: 0)
         request?.endAudio()
         task?.cancel()
-        request = nil
+        setTapRequest(nil)
         task = nil
         isListening = false
         try? AVAudioSession.sharedInstance()

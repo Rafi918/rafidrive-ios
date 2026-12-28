@@ -836,10 +836,16 @@ struct GalleryDetailView: View {
         if recording {
             recorder?.stop()
             recording = false
+            try? AVAudioSession.sharedInstance()
+                .setActive(false, options: .notifyOthersOnDeactivation)
             guard let url = recorder?.url else { return }
             recorder = nil
             await engine.addFiles(urls: [url], folder: file.folder)
             errorText = nil
+            return
+        }
+        if ControlSession.shared.continuousActive {
+            errorText = "أوقف الوضع المستمر أولاً حتى تسجّل تعليقاً"
             return
         }
         let granted = await withCheckedContinuation { continuation in

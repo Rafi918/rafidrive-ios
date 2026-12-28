@@ -198,6 +198,7 @@ final class DownloadEngine: NSObject, ObservableObject {
                  headers: [String: String] = [:],
                  knownTotal: Int64 = -1,
                  acceptsRanges: Bool = false) -> UUID {
+        guard url.scheme == "http" || url.scheme == "https" else { return UUID() }
         let name = suggestedName.flatMap { $0.isEmpty ? nil : $0 }
             ?? Self.fileName(from: url)
         var item = DownloadItem(urlString: url.absoluteString, name: name)
@@ -829,7 +830,24 @@ final class DownloadEngine: NSObject, ObservableObject {
         let bad = CharacterSet(charactersIn: "/\\:?%*|\"<>")
         let cleaned = name.components(separatedBy: bad).joined(separator: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "ملف" : String(cleaned.prefix(180))
+        // `.` / `..` survive the character filter and would walk
+        // out of Downloads/files via appendingPathComponent.
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".."
+            || cleaned.allSatisfy({ $0 == "." }) {
+            return "ملف"
+        }
+        return String(cleaned.prefix(180))
+    }
+
+    nonisolated static func httpFailureLine(_ status: Int) -> String {
+        switch status {
+        case 401, 403: return "الخادم رفض التنزيل"
+        case 404: return "الملف غير موجود على الرابط"
+        case 408, 504: return "طوّل الرد، حاول ثانية"
+        case 429: return "الخادم مشغول، حاول بعد شوية"
+        case 500...599: return "الخادم ما رد صح، حاول بعد شوية"
+        default: return "تعذّر التنزيل، حاول ثانية"
+        }
     }
 
     nonisolated static func fileName(from url: URL) -> String {
@@ -984,7 +1002,7 @@ extension DownloadEngine: URLSessionDownloadDelegate {
             guard (200..<300).contains(status) else {
                 try? FileManager.default.removeItem(at: staging)
                 self.fail(parsed.itemID,
-                          message: "الخادم رد \(status)",
+                          message: Self.httpFailureLine(status),
                           retryable: status >= 500 || status == 429,
                           segment: parsed.segment)
                 return

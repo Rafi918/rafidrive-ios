@@ -47,6 +47,10 @@ enum ArchiveExtractor {
     /// Hard caps, checked before a single byte is written.
     static let maxEntries = 10_000
     static let maxTotalBytes: Int64 = 20 * 1024 * 1024 * 1024  // 20 GiB
+    /// ZIP/TAR/GZ load the archive into RAM. On a 6 GB phone a
+    /// multi-gigabyte in-memory extract jetsams the app; 7z/RAR
+    /// stay file-backed and keep the larger cap.
+    static let maxInMemoryBytes: Int64 = 256 * 1024 * 1024
 
     /// Refuse bombs and oversize archives with a clear reason.
     nonisolated private static func checkLimits(entries: Int,
@@ -72,7 +76,6 @@ enum ArchiveExtractor {
     /// is a symlink pointing outside it. Returns real file count.
     nonisolated private static func sweep(_ destination: URL) throws -> Int {
         let fm = FileManager.default
-        let base = destination.standardizedFileURL.path
         var count = 0
         var total: Int64 = 0
         guard let walker = fm.enumerator(
@@ -86,7 +89,7 @@ enum ArchiveExtractor {
                 try? fm.removeItem(at: url)   // links never survive
                 continue
             }
-            guard url.standardizedFileURL.path.hasPrefix(base) else {
+            guard isInside(url, base: destination) else {
                 try? fm.removeItem(at: url)
                 continue
             }
@@ -115,7 +118,7 @@ enum ArchiveExtractor {
         try FileManager.default.createDirectory(
             at: destination, withIntermediateDirectories: true)
         if name.hasSuffix(".tar.gz") || name.hasSuffix(".tgz") {
-            let tar = try gunzip(try Data(contentsOf: file))
+            let tar = try gunzip(try loadInMemory(file))
             return try extractTar(data: tar, to: destination)
         }
         switch file.pathExtension.lowercased() {
@@ -126,12 +129,12 @@ enum ArchiveExtractor {
             return try extractRar(file: file, to: destination,
                                   password: password)
         case "zip":
-            return try extractZip(data: try Data(contentsOf: file),
+            return try extractZip(data: try loadInMemory(file),
                                   to: destination, password: password)
         case "tar":
-            return try extractTar(data: try Data(contentsOf: file), to: destination)
+            return try extractTar(data: try loadInMemory(file), to: destination)
         case "gz":
-            let raw = try gunzip(try Data(contentsOf: file))
+            let raw = try gunzip(try loadInMemory(file))
             let inner = String(file.lastPathComponent.dropLast(3))
             try raw.write(to: destination.appendingPathComponent(
                 DownloadEngine.sanitized(inner)))
@@ -143,14 +146,34 @@ enum ArchiveExtractor {
 
     // MARK: - Shared
 
+    nonisolated private static func loadInMemory(_ file: URL) throws -> Data {
+        let size = (try? FileManager.default.attributesOfItem(
+            atPath: file.path)[.size] as? Int64) ?? 0
+        if size > maxInMemoryBytes {
+            throw ArchiveError.tooBig(
+                "الأرشيف أكبر من الحد الآمن للذاكرة — فكّه على جهاز أوسع")
+        }
+        return try Data(contentsOf: file)
+    }
+
     /// Join an entry path safely: no absolute paths, no `..` escape.
-    nonisolated private static func safeURL(_ base: URL, _ entry: String) -> URL? {
+    nonisolated static func safeURL(_ base: URL, _ entry: String) -> URL? {
         var url = base
         for part in entry.split(separator: "/") {
             if part == ".." || part == "." { continue }
             url.appendPathComponent(String(part))
         }
-        return url.path.hasPrefix(base.path) ? url : nil
+        return isInside(url, base: base) ? url : nil
+    }
+
+    /// `hasPrefix(base.path)` treated `/extract` and `/extract-evil`
+    /// as the same folder. Require a path-separator boundary.
+    nonisolated static func isInside(_ url: URL, base: URL) -> Bool {
+        let basePath = base.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        if path == basePath { return true }
+        let prefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+        return path.hasPrefix(prefix)
     }
 
     nonisolated private static func write(_ data: Data, to url: URL) throws {
@@ -207,11 +230,19 @@ enum ArchiveExtractor {
             | UInt32(data[data.count - 2]) << 16
             | UInt32(data[data.count - 1]) << 24)
         let body = data.subdata(in: offset..<(data.count - 8))
-        if isize > 0 { return try inflate(body, expectedSize: isize) }
-        // Unknown size: grow geometrically.
+        if isize > 0 {
+            if Int64(isize) > maxInMemoryBytes {
+                throw ArchiveError.tooBig(
+                    "الأرشيف بعد الفك أكبر من الحد الآمن للذاكرة")
+            }
+            return try inflate(body, expectedSize: isize)
+        }
+        // Unknown size: grow geometrically, never past the RAM cap.
         var capacity = max(body.count * 4, 1 << 20)
-        while capacity <= 1 << 31 {
+        let cap = Int(maxInMemoryBytes)
+        while capacity <= cap {
             if let out = try? inflate(body, expectedSize: capacity) { return out }
+            if capacity > cap / 2 { break }
             capacity *= 2
         }
         throw ArchiveError.corrupt("gzip body")
@@ -269,11 +300,18 @@ enum ArchiveExtractor {
 
     // MARK: - ZIP
 
-    nonisolated private static func u16(_ d: Data, _ o: Int) -> Int {
-        Int(d[o]) | Int(d[o + 1]) << 8
+    nonisolated private static func require(_ d: Data, _ o: Int, _ n: Int) throws {
+        guard o >= 0, n >= 0, o + n <= d.count else {
+            throw ArchiveError.corrupt("zip truncated")
+        }
     }
-    nonisolated private static func u32(_ d: Data, _ o: Int) -> Int64 {
-        Int64(UInt32(d[o]) | UInt32(d[o + 1]) << 8
+    nonisolated private static func u16(_ d: Data, _ o: Int) throws -> Int {
+        try require(d, o, 2)
+        return Int(d[o]) | Int(d[o + 1]) << 8
+    }
+    nonisolated private static func u32(_ d: Data, _ o: Int) throws -> Int64 {
+        try require(d, o, 4)
+        return Int64(UInt32(d[o]) | UInt32(d[o + 1]) << 8
             | UInt32(d[o + 2]) << 16 | UInt32(d[o + 3]) << 24)
     }
 
@@ -284,12 +322,12 @@ enum ArchiveExtractor {
         let floor = max(0, data.count - 65_557)
         var i = data.count - 22
         while i >= floor {
-            if u32(data, i) == 0x0605_4b50 { eocd = i; break }
+            if try u32(data, i) == 0x0605_4b50 { eocd = i; break }
             i -= 1
         }
         guard let eocd else { throw ArchiveError.corrupt("zip directory") }
-        var cursor = Int(u32(data, eocd + 16))
-        let total = u16(data, eocd + 10)
+        var cursor = Int(try u32(data, eocd + 16))
+        let total = try u16(data, eocd + 10)
         if total > maxEntries {
             throw ArchiveError.tooBig(
                 "الأرشيف بيه ملفات هواية (\(total)) — الحد \(maxEntries) ملف")
@@ -297,19 +335,20 @@ enum ArchiveExtractor {
         var declaredTotal: Int64 = 0
         var count = 0
         for _ in 0..<total {
-            guard cursor + 46 <= data.count, u32(data, cursor) == 0x0201_4b50
+            guard cursor + 46 <= data.count, try u32(data, cursor) == 0x0201_4b50
             else { throw ArchiveError.corrupt("zip entry") }
-            let flags = u16(data, cursor + 8)
-            let method = u16(data, cursor + 10)
-            let modTime = u16(data, cursor + 12)
-            let crc = u32(data, cursor + 16)
-            var compSize = u32(data, cursor + 20)
-            var rawSize = u32(data, cursor + 24)
-            let nameLen = u16(data, cursor + 28)
-            let extraLen = u16(data, cursor + 30)
-            let commentLen = u16(data, cursor + 32)
-            var localOffset = u32(data, cursor + 42)
+            let flags = try u16(data, cursor + 8)
+            let method = try u16(data, cursor + 10)
+            let modTime = try u16(data, cursor + 12)
+            let crc = try u32(data, cursor + 16)
+            var compSize = try u32(data, cursor + 20)
+            var rawSize = try u32(data, cursor + 24)
+            let nameLen = try u16(data, cursor + 28)
+            let extraLen = try u16(data, cursor + 30)
+            let commentLen = try u16(data, cursor + 32)
+            var localOffset = try u32(data, cursor + 42)
             let nameStart = cursor + 46
+            try require(data, nameStart, nameLen + extraLen + commentLen)
             let name = String(
                 bytes: data.subdata(in: nameStart..<(nameStart + nameLen)),
                 encoding: .utf8) ?? "ملف"
@@ -317,18 +356,19 @@ enum ArchiveExtractor {
             var extra = nameStart + nameLen
             let extraEnd = extra + extraLen
             while extra + 4 <= extraEnd {
-                let tag = u16(data, extra), len = u16(data, extra + 2)
+                let tag = try u16(data, extra), len = try u16(data, extra + 2)
                 if tag == 0x0001 {
                     var p = extra + 4
-                    func next64() -> Int64 {
+                    func next64() throws -> Int64 {
+                        try require(data, p, 8)
                         defer { p += 8 }
                         var v: Int64 = 0
                         for k in 0..<8 { v |= Int64(data[p + k]) << (8 * k) }
                         return v
                     }
-                    if rawSize == 0xFFFF_FFFF { rawSize = next64() }
-                    if compSize == 0xFFFF_FFFF { compSize = next64() }
-                    if localOffset == 0xFFFF_FFFF { localOffset = next64() }
+                    if rawSize == 0xFFFF_FFFF { rawSize = try next64() }
+                    if compSize == 0xFFFF_FFFF { compSize = try next64() }
+                    if localOffset == 0xFFFF_FFFF { localOffset = try next64() }
                 }
                 if tag == 0x9901 {  // AES encryption marker
                     throw ArchiveError.unsupported("ZIP-AES")
@@ -339,13 +379,19 @@ enum ArchiveExtractor {
             declaredTotal += rawSize
             try checkLimits(entries: total, totalBytes: declaredTotal,
                             compressedBytes: Int64(data.count))
+            if rawSize > maxInMemoryBytes || compSize > maxInMemoryBytes {
+                throw ArchiveError.tooBig(
+                    "ملف داخل الأرشيف أكبر من الحد الآمن للذاكرة")
+            }
             if name.hasSuffix("/") { continue }
             // Local header: data follows its own name/extra lengths.
             let local = Int(localOffset)
-            guard local + 30 <= data.count, u32(data, local) == 0x0403_4b50
+            guard local + 30 <= data.count, try u32(data, local) == 0x0403_4b50
             else { throw ArchiveError.corrupt("zip local header") }
-            let dataStart = local + 30 + u16(data, local + 26) + u16(data, local + 28)
-            guard dataStart + Int(compSize) <= data.count else {
+            let dataStart = local + 30 + (try u16(data, local + 26))
+                + (try u16(data, local + 28))
+            guard dataStart >= 0, compSize >= 0,
+                  dataStart + Int(compSize) <= data.count else {
                 throw ArchiveError.corrupt("zip data")
             }
             var body = data.subdata(in: dataStart..<(dataStart + Int(compSize)))

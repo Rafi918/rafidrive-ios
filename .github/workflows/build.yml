@@ -43,6 +43,8 @@ jobs:
           python3 scripts/generate_icon.py
       - name: Reliability unit checks
         run: python3 scripts/test_reliability.py
+      - name: Control static checks
+        run: python3 scripts/check_control.py
       - name: Generate Xcode project
         run: |
           set -euo pipefail

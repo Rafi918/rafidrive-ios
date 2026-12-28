@@ -36,7 +36,7 @@ struct ControlAPIClient {
         var errorDescription: String? {
             switch self {
             case .notConfigured:
-                return "افتح إعدادات التحكم وأدخل الرابط والتوكن أولاً"
+                return "افتح إعدادات التحكم وأدخل الرابط ورمز الاقتران أولاً"
             case .badURL:
                 return "رابط التحكم غير صالح"
             case .commandTooLong:
@@ -144,6 +144,9 @@ struct ControlAPIClient {
     }
 
     private let session: URLSession
+    /// One session for pairing so a save-tap does not leak a new
+    /// URLSession (and its delegate) on every attempt.
+    private static let pairingClient = ControlAPIClient()
 
     init(session: URLSession = ControlAPIClient.makeSession()) {
         self.session = session
@@ -235,6 +238,12 @@ struct ControlAPIClient {
     /// (pre-connect failure / 429): a consumed code is never resent.
     static func pair(base: String, code: String) async throws -> String {
         let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
+        guard ControlEndpointValidator.isValidBaseURL(trimmed) else {
+            throw APIError.badURL
+        }
+        guard ControlEndpointValidator.isValidPairingCode(code) else {
+            throw APIError.http(400, "رمز الاقتران غير صالح")
+        }
         guard let url = URL(string: "\(trimmed)/control/pair") else {
             throw APIError.badURL
         }
@@ -244,7 +253,7 @@ struct ControlAPIClient {
                          forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(
             withJSONObject: ["code": code])
-        let client = ControlAPIClient()
+        let client = ControlAPIClient.pairingClient
         var attempt = 0
         while true {
             attempt += 1

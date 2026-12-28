@@ -15,6 +15,9 @@ final class ControlSession: ObservableObject {
     @Published var startRequested = false
 
     private let client = ControlAPIClient()
+    /// Owned here so biometric lock / tab recreation cannot tear
+    /// down continuous listening while the session is still active.
+    let speech = ControlSpeech()
     private var sessionID = UUID().uuidString
     private var lastCommand = ""
     private var workTask: Task<Void, Never>?
@@ -40,11 +43,9 @@ final class ControlSession: ObservableObject {
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty }
             .joined(separator: " ")
-        if stopWords.contains(cleaned) { return true }
-        let words = cleaned.split(separator: " ").map(String.init)
-        guard words.count <= 3, let first = words.first,
-              let last = words.last else { return false }
-        return stopWords.contains(first) || stopWords.contains(last)
+        // Whole-utterance only. Matching the first/last word treated
+        // «وقف الفيديو» as a stop command and swallowed a real order.
+        return stopWords.contains(cleaned)
     }
 
     private init() {}
@@ -58,7 +59,7 @@ final class ControlSession: ObservableObject {
     /// Fire-and-forget warmup so reconnect overlaps his speech.
     func warmup(source: String) {
         guard ControlKeychain.isConfigured else {
-            state = .failed("افتح إعدادات التحكم وأدخل الرابط والتوكن أولاً")
+            state = .failed("افتح إعدادات التحكم وأدخل الرابط ورمز الاقتران أولاً")
             return
         }
         sessionID = UUID().uuidString
@@ -96,7 +97,7 @@ final class ControlSession: ObservableObject {
                         }
                     })
                 guard !Task.isCancelled else { return }
-                await handle(response, command: command)
+                _ = await handle(response, command: command)
             } catch {
                 guard !Task.isCancelled else { return }
                 record(command: command, outcome: Self.friendly(error),
@@ -106,30 +107,29 @@ final class ControlSession: ObservableObject {
         }
     }
 
+    @discardableResult
     private func answerConfirmation(_ confirmation: ControlConfirmation,
-                                    approved: Bool) {
+                                    approved: Bool) async -> Bool {
         state = .sending
         let id = sessionID
         let command = lastCommand
-        workTask = Task {
-            do {
-                let response = try await client.confirm(
-                    sessionID: id, confirmationID: confirmation.id,
-                    approved: approved)
-                guard !Task.isCancelled else { return }
-                if approved {
-                    await handle(response, command: command)
-                } else {
-                    let line = "توقف: إجراء لم تطلبه"
-                    record(command: command, outcome: line, succeeded: false)
-                    state = .done(line)
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                record(command: command, outcome: Self.friendly(error),
-                       succeeded: false)
-                state = .failed(Self.friendly(error))
+        do {
+            let response = try await client.confirm(
+                sessionID: id, confirmationID: confirmation.id,
+                approved: approved)
+            if approved {
+                return await handle(response, command: command)
             }
+            let line = "توقف: إجراء لم تطلبه"
+            record(command: command, outcome: line, succeeded: false)
+            state = .done(line)
+            return false
+        } catch {
+            if error is CancellationError { return false }
+            record(command: command, outcome: Self.friendly(error),
+                   succeeded: false)
+            state = .failed(Self.friendly(error))
+            return false
         }
     }
 
@@ -140,7 +140,7 @@ final class ControlSession: ObservableObject {
     func startContinuous(speech: ControlSpeech) {
         guard !continuousActive else { return }
         guard ControlKeychain.isConfigured else {
-            state = .failed("افتح إعدادات التحكم وأدخل الرابط والتوكن أولاً")
+            state = .failed("افتح إعدادات التحكم وأدخل الرابط ورمز الاقتران أولاً")
             return
         }
         continuousActive = true
@@ -233,8 +233,7 @@ final class ControlSession: ObservableObject {
                         }
                     }
                 })
-            await handle(response, command: command)
-            return true
+            return await handle(response, command: command)
         } catch {
             if error is CancellationError { return false }
             record(command: command, outcome: Self.friendly(error),
@@ -260,19 +259,20 @@ final class ControlSession: ObservableObject {
 
     // MARK: - Internals
 
+    @discardableResult
     private func handle(_ response: ControlAPIClient.Response,
-                        command: String) async {
+                        command: String) async -> Bool {
         if let confirmation = response.controlConfirmation {
             // He named it: it runs. He didn't: it stops, one plain
             // status line, no sheet and no lecture.
-            answerConfirmation(confirmation,
-                               approved: confirmation
-                                   .matchesExplicitCommand(command))
-            return
+            return await answerConfirmation(
+                confirmation,
+                approved: confirmation.matchesExplicitCommand(command))
         }
         let message = response.displayLine
         record(command: command, outcome: message, succeeded: true)
         state = .done(message)
+        return true
     }
 
     private func record(command: String, outcome: String, succeeded: Bool) {
@@ -283,7 +283,7 @@ final class ControlSession: ObservableObject {
         history = ControlHistoryStore.load()
     }
 
-    private static func friendly(_ error: Error) -> String {
+    nonisolated static func friendly(_ error: Error) -> String {
         if error is CancellationError { return "توقف" }
         // Only our own Arabic lines reach the UI; a raw system or
         // server string (English, codes) never does.

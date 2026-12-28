@@ -8,11 +8,24 @@ final class NetworkMonitor {
 
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "me.devrafi.rafidrive.network-monitor")
-    private(set) var isOnWiFi = false
-    private(set) var isOnline = false
+    private let stateLock = NSLock()
+    private var _isOnWiFi = false
+    private var _isOnline = false
+    private var _hasReceivedPath = false
+    var isOnWiFi: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _isOnWiFi
+    }
+    var isOnline: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _isOnline
+    }
     /// False until the first path is known: isOnWiFi=false before that
     /// means "unknown", not "no Wi-Fi", and the UI must say so.
-    private(set) var hasReceivedPath = false
+    var hasReceivedPath: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _hasReceivedPath
+    }
     /// Called (on the monitor queue) whenever connectivity changes.
     var onChange: (() -> Void)?
     /// Additional observers (download engine wakes on reconnect).
@@ -32,9 +45,11 @@ final class NetworkMonitor {
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
-            self.isOnWiFi = path.usesInterfaceType(.wifi)
-            self.isOnline = path.status == .satisfied
-            self.hasReceivedPath = true
+            self.stateLock.lock()
+            self._isOnWiFi = path.usesInterfaceType(.wifi)
+            self._isOnline = path.status == .satisfied
+            self._hasReceivedPath = true
+            self.stateLock.unlock()
             self.onChange?()
             self.notifyObservers()
         }
@@ -47,9 +62,11 @@ final class NetworkMonitor {
     /// auto-backup items queued until the next network change.
     func syncCurrentPath() {
         let path = monitor.currentPath
-        isOnWiFi = path.usesInterfaceType(.wifi)
-        isOnline = path.status == .satisfied
-        hasReceivedPath = true
+        stateLock.lock()
+        _isOnWiFi = path.usesInterfaceType(.wifi)
+        _isOnline = path.status == .satisfied
+        _hasReceivedPath = true
+        stateLock.unlock()
         onChange?()
         notifyObservers()
     }

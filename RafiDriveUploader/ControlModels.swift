@@ -41,8 +41,16 @@ enum ControlEndpointValidator {
 
     static func isPrivateHost(_ host: String) -> Bool {
         if host == "localhost" || host.hasSuffix(".local") { return true }
-        if host == "::1" || host.hasPrefix("fe80:") ||
-            host.hasPrefix("fc") || host.hasPrefix("fd") { return true }
+        // IPv6 only when the host actually looks like an address.
+        // `hasPrefix("fc")` used to treat hostnames such as
+        // fcbarcelona.com as unique-local and allow cleartext HTTP.
+        if host.contains(":") {
+            if host == "::1" || host.hasPrefix("fe80:") ||
+                host.hasPrefix("fc") || host.hasPrefix("fd") {
+                return true
+            }
+            return false
+        }
         let parts = host.split(separator: ".").compactMap { Int($0) }
         guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) })
         else { return false }
@@ -59,6 +67,11 @@ enum ControlEndpointValidator {
         return trimmed.count >= 16 && trimmed.count <= 512 &&
             trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil &&
             trimmed.rangeOfCharacter(from: .controlCharacters) == nil
+    }
+
+    static func isValidPairingCode(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.count == 6 && trimmed.allSatisfy(\.isNumber)
     }
 }
 

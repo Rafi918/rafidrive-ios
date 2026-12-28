@@ -4,8 +4,8 @@ import UIKit
 /// «تحكم» tab: hold the mic, say the command, it runs.
 /// Name + one short line; everything else behind شرح الأداة.
 struct ControlView: View {
-    @StateObject private var session = ControlSession.shared
-    @StateObject private var speech = ControlSpeech()
+    @ObservedObject private var session = ControlSession.shared
+    @ObservedObject private var speech = ControlSession.shared.speech
     @State private var typedCommand = ""
     @State private var showSettings = false
     @State private var showHelp = false
@@ -276,6 +276,7 @@ struct ControlSettingsView: View {
     @State private var experimental = ControlFeatureFlag.isEnabled
     @State private var routeStatus = ""
     @State private var saveError = ""
+    @State private var pairing = false
 
     private var hasToken: Bool { !(ControlKeychain.token ?? "").isEmpty }
     private var hasGroqKey: Bool { !(ControlKeychain.groqKey ?? "").isEmpty }
@@ -340,7 +341,9 @@ struct ControlSettingsView: View {
                     Button("إلغاء") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("حفظ") { save() }.fontWeight(.semibold)
+                    Button("حفظ") { save() }
+                        .fontWeight(.semibold)
+                        .disabled(pairing)
                 }
             }
             .environment(\.layoutDirection, .rightToLeft)
@@ -357,8 +360,7 @@ struct ControlSettingsView: View {
             return
         }
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isPairingCode = cleanToken.count == 6 &&
-            cleanToken.allSatisfy(\.isNumber)
+        let isPairingCode = ControlEndpointValidator.isValidPairingCode(cleanToken)
         if !cleanToken.isEmpty && !isPairingCode &&
             !ControlEndpointValidator.isValidToken(cleanToken) {
             saveError = "أدخل رمز الاقتران من ٦ أرقام"
@@ -369,8 +371,11 @@ struct ControlSettingsView: View {
                 saveError = "أدخل رابط التحكم أولاً"
                 return
             }
+            guard !pairing else { return }
+            pairing = true
             saveError = "جارٍ الاقتران…"
             Task { @MainActor in
+                defer { pairing = false }
                 do {
                     let exchanged = try await ControlAPIClient.pair(
                         base: base, code: cleanToken)
@@ -378,7 +383,7 @@ struct ControlSettingsView: View {
                     ControlKeychain.token = exchanged
                     finishSave()
                 } catch {
-                    saveError = "فشل الاقتران: تأكد من الرابط والرمز والواي فاي"
+                    saveError = ControlSession.friendly(error)
                 }
             }
             return

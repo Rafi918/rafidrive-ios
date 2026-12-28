@@ -128,3 +128,18 @@ inspected line by line before adoption.
 
 <!-- ci retrigger 2026-12-28 runner capacity -->
 <!-- ci retrigger 2 2026-12-28 -->
+
+## Audit hardening (2026-12-28)
+
+- Continuous listening is owned by `ControlSession`, so Face ID lock
+  (which tears down the tab) no longer kills the mic.
+- Push-to-talk start is generation-guarded: lifting the finger during
+  the permission prompt cannot leave the engine running.
+- Audio taps refuse a 0 Hz format (that used to raise an uncatchable
+  ObjC exception) and the speech request swap is locked.
+- Stop words match the whole utterance only, so «وقف الفيديو» runs.
+- Pairing refuses a public HTTP URL and a non-6-digit code; IPv6
+  private-host checks require a colon so `fcbarcelona.com` is not
+  treated as unique-local.
+- Drive settings use the same https-or-private-http rule.
+- ZIP/TAR/GZ refuse in-memory extracts over 256 MiB (6 GB phone).
