@@ -99,6 +99,16 @@ check("deferred queue line is honest, not تم",
       "الأمر بالانتظار" in all_swift)
 check("retry status in Arabic",
       "يعيد المحاولة" in all_swift)
+# Continuous actually continuous (2026-12-28 live failure)
+check("continuous survives backgrounding (playAndRecord voiceChat)",
+      ".playAndRecord" in all_swift and ".voiceChat" in all_swift)
+check("continuous interruption/route restart",
+      "interruptionNotification" in all_swift
+      and "routeChangeNotification" in all_swift
+      and "restartEngine" in all_swift)
+check("silence timer only on changed transcript + utterance cap",
+      "let changed = text != transcript" in all_swift
+      and "utteranceStarted" in all_swift)
 
 # Signing surface untouched (hashes recorded 2026-12-27 pre-merge)
 expected = {
@@ -113,8 +123,9 @@ for rel, digest in expected.items():
 
 plist = plistlib.loads((APP / "Info.plist").read_bytes())
 check("plist speech usage", "NSSpeechRecognitionUsageDescription" in plist)
-check("plist background modes unchanged",
-      plist.get("UIBackgroundModes") == ["fetch", "processing"])
+check("plist background modes include audio (continuous listening "
+      "must survive YouTube foregrounding, 2026-12-28)",
+      plist.get("UIBackgroundModes") == ["audio", "fetch", "processing"])
 check("plist url scheme",
       plist["CFBundleURLTypes"][0]["CFBundleURLSchemes"] == ["rafidrive"])
 

@@ -36,6 +36,11 @@ final class ControlSpeech: ObservableObject {
     /// cancelled task can never overwrite the live transcript,
     /// re-arm timers, or spawn a second restart.
     private var generation = 0
+    private var observers: [NSObjectProtocol] = []
+    /// When the current utterance's first words landed: hard cap so
+    /// speaker bleed / partial revisions can never hold an
+    /// utterance hostage past the silence window.
+    private var utteranceStarted: Date?
 
     func requestPermissions() async -> Bool {
         let speechOK = await withCheckedContinuation { continuation in
@@ -85,13 +90,24 @@ final class ControlSpeech: ObservableObject {
 
         let audioSession = AVAudioSession.sharedInstance()
         do {
-            try audioSession.setCategory(.record, mode: .measurement,
-                                         options: .duckOthers)
+            // playAndRecord + voiceChat: continuous mode must keep
+            // listening AFTER a command foregrounds YouTube
+            // (RafiDrive backgrounds; with the `audio` background
+            // mode + an active record session iOS keeps us alive,
+            // voiceChat echo-cancels the video audio so the mic
+            // hears him, not the speaker). .record/.measurement
+            // died on backgrounding — «المستمر مو مستمر»
+            // (2026-12-28).
+            try audioSession.setCategory(
+                .playAndRecord, mode: .voiceChat,
+                options: [.duckOthers, .defaultToSpeaker,
+                          .allowBluetoothHFP])
             try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
             errorText = "تعذّر تشغيل الميكروفون"
             return
         }
+        observeAudioSession()
 
         let input = audioEngine.inputNode
         let format = input.outputFormat(forBus: 0)
@@ -148,10 +164,23 @@ final class ControlSpeech: ObservableObject {
     private func handle(result: SFSpeechRecognitionResult?,
                         error: Error?) {
         if let result {
-            transcript = String(
+            let text = String(
                 result.bestTranscription.formattedString.prefix(2000))
-            if continuous, !transcript.isEmpty {
+            // Only a CHANGED transcript re-arms the 1.4s silence
+            // timer: identical partial revisions (speaker bleed,
+            // recognizer churn) used to postpone emission forever.
+            let changed = text != transcript
+            transcript = text
+            if continuous, !transcript.isEmpty, changed {
+                if utteranceStarted == nil {
+                    utteranceStarted = Date()
+                }
                 onActivity?()
+                if let started = utteranceStarted,
+                   Date().timeIntervalSince(started) > 8 {
+                    emitUtterance()
+                    return
+                }
                 armSilenceTimer()
             }
         }
@@ -186,6 +215,7 @@ final class ControlSpeech: ObservableObject {
             in: .whitespacesAndNewlines)
         guard continuous, !text.isEmpty else { return }
         silenceTimer?.cancel()
+        utteranceStarted = nil
         transcript = ""
         // Listen again first, then execute: the session chains
         // commands serially while recognition keeps running.
@@ -194,18 +224,82 @@ final class ControlSpeech: ObservableObject {
     }
 
     private func scheduleRestart() {
-        guard continuous, audioEngine.isRunning else { return }
+        guard continuous else { return }
         restartTimer?.cancel()
         let item = DispatchWorkItem { [weak self] in
             Task { @MainActor in
-                guard let self, self.continuous,
-                      self.audioEngine.isRunning else { return }
-                self.beginRecognition()
+                guard let self, self.continuous else { return }
+                if self.audioEngine.isRunning {
+                    self.beginRecognition()
+                } else {
+                    self.restartEngine()
+                }
             }
         }
         restartTimer = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6,
                                       execute: item)
+    }
+
+    /// YouTube playback / a call / route change interrupts the
+    /// audio session and stops the engine; without this the loop
+    /// looked alive («يسمعك») but heard nothing ever again.
+    private func observeAudioSession() {
+        guard observers.isEmpty else { return }
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil, queue: .main) { [weak self] note in
+            Task { @MainActor in
+                guard let self, self.continuous else { return }
+                let type = (note.userInfo?[
+                    AVAudioSessionInterruptionTypeKey] as? UInt)
+                    .flatMap(AVAudioSession.InterruptionType.init)
+                if type == .ended {
+                    self.restartEngine()
+                }
+            }
+        })
+        observers.append(center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.continuous,
+                      !self.audioEngine.isRunning else { return }
+                self.restartEngine()
+            }
+        })
+        observers.append(center.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: audioEngine, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.continuous else { return }
+                self.restartEngine()
+            }
+        })
+    }
+
+    private func restartEngine() {
+        guard continuous else { return }
+        try? AVAudioSession.sharedInstance().setActive(
+            true, options: .notifyOthersOnDeactivation)
+        if !audioEngine.isRunning {
+            let input = audioEngine.inputNode
+            let format = input.outputFormat(forBus: 0)
+            input.removeTap(onBus: 0)
+            input.installTap(onBus: 0, bufferSize: 1024,
+                             format: format) { [weak self] buffer, _ in
+                self?.request?.append(buffer)
+            }
+            audioEngine.prepare()
+            try? audioEngine.start()
+        }
+        if audioEngine.isRunning {
+            isListening = true
+            beginRecognition()
+        } else {
+            scheduleRestart()
+        }
     }
 
     /// Stops listening and returns the final transcript.
@@ -224,6 +318,11 @@ final class ControlSpeech: ObservableObject {
     private func teardown() {
         generation += 1
         continuous = false
+        utteranceStarted = nil
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        observers = []
         autoStop?.cancel()
         autoStop = nil
         silenceTimer?.cancel()
