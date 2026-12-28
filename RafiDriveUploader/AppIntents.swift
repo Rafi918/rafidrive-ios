@@ -111,12 +111,16 @@ struct WarmupControlIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         guard ControlKeychain.isConfigured else {
-            return .result(dialog: "افتح RafiDrive وأدخل رابط التحكم والتوكن أولاً")
+            return .result(dialog: "افتح RafiDrive وأدخل رابط التحكم ورمز الاقتران أولاً")
         }
         let client = ControlAPIClient()
-        _ = try await client.warmup(sessionID: UUID().uuidString,
-                                    source: "shortcut")
-        return .result(dialog: "جاهز")
+        do {
+            _ = try await client.warmup(sessionID: UUID().uuidString,
+                                        source: "shortcut")
+            return .result(dialog: "جاهز")
+        } catch {
+            return .result(dialog: "\(ControlSession.friendly(error))")
+        }
     }
 }
 
@@ -135,22 +139,30 @@ struct SendControlCommandIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         guard ControlKeychain.isConfigured else {
-            return .result(dialog: "افتح RafiDrive وأدخل رابط التحكم والتوكن أولاً")
+            return .result(dialog: "افتح RafiDrive وأدخل رابط التحكم ورمز الاقتران أولاً")
+        }
+        let text = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            return .result(dialog: "ماكو أمر للتنفيذ")
         }
         let client = ControlAPIClient()
         let sessionID = UUID().uuidString
         _ = try? await client.warmup(sessionID: sessionID, source: "siri")
-        var response = try await client.command(
-            sessionID: sessionID, source: "siri", text: command)
-        if let confirmation = response.controlConfirmation {
-            let approved = confirmation.matchesExplicitCommand(command)
-            response = try await client.confirm(
-                sessionID: sessionID, confirmationID: confirmation.id,
-                approved: approved)
-            if !approved {
-                return .result(dialog: "توقف: إجراء لم تطلبه")
+        do {
+            var response = try await client.command(
+                sessionID: sessionID, source: "siri", text: text)
+            if let confirmation = response.controlConfirmation {
+                let approved = confirmation.matchesExplicitCommand(text)
+                response = try await client.confirm(
+                    sessionID: sessionID, confirmationID: confirmation.id,
+                    approved: approved)
+                if !approved {
+                    return .result(dialog: "توقف: إجراء لم تطلبه")
+                }
             }
+            return .result(dialog: "\(response.displayLine)")
+        } catch {
+            return .result(dialog: "\(ControlSession.friendly(error))")
         }
-        return .result(dialog: "\(response.displayLine)")
     }
 }

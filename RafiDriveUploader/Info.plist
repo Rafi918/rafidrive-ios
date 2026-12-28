@@ -52,6 +52,19 @@
 	<string>لأوامر التحكم الصوتية ولتعليق صوتي على صورك داخل RafiDrive</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>لتحويل أوامرك الصوتية إلى نص داخل RafiDrive</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>whatsapp</string>
+		<string>youtube</string>
+		<string>maps</string>
+		<string>shortcuts</string>
+		<string>instagram</string>
+		<string>tg</string>
+		<string>tiktok</string>
+		<string>tel</string>
+		<string>sms</string>
+		<string>mailto</string>
+	</array>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

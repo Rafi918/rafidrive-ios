@@ -128,3 +128,57 @@ inspected line by line before adoption.
 
 <!-- ci retrigger 2026-12-28 runner capacity -->
 <!-- ci retrigger 2 2026-12-28 -->
+
+## Audit hardening (2026-12-28)
+
+- Continuous listening is owned by `ControlSession`, so Face ID lock
+  (which tears down the tab) no longer kills the mic.
+- Push-to-talk start is generation-guarded: lifting the finger during
+  the permission prompt cannot leave the engine running.
+- Audio taps refuse a 0 Hz format (that used to raise an uncatchable
+  ObjC exception) and the speech request swap is locked.
+- Stop words match the whole utterance only, so «وقف الفيديو» runs.
+- Pairing refuses a public HTTP URL and a non-6-digit code; IPv6
+  private-host checks require a colon so `fcbarcelona.com` is not
+  treated as unique-local.
+- Drive settings use the same https-or-private-http rule.
+- ZIP/TAR/GZ refuse in-memory extracts over 256 MiB (6 GB phone).
+
+## Skydive-style voice loop (2026-12-28)
+
+Free-signing unchanged. No new entitlements. Existing Kali endpoints
+stay the source of truth for anything the phone cannot do locally.
+
+- **Tier-0 local router** (`ControlLocalRouter`): high-confidence
+  Arabic/Iraqi/English phrases open apps, call, SMS, WhatsApp, search,
+  run Shortcuts, or fire a saved macro with no server round-trip.
+- **Zero dead-ends:** unrecognized, compound (`وبعدين` / `ثم` / two
+  actions joined by `و`), or ambiguous speech is sent to
+  `POST /control/command` with the raw `text` plus optional
+  `normalized_text`. Old servers ignore the extra field.
+- **Iraqi + mixed ASR normalization:** alef/ya/teh/tashkeel, Eastern
+  digits, fillers (`بالله`/`هسه`/`افتحلي`/`خابر`/`دز`/`دورلي`), and
+  app aliases (وتساب/WhatsApp, يوتوب/YouTube, …).
+- Adaptive silence timeout (default 0.9s), optional wake word
+  (`رافي` / `يا رافي`), live input meter, latency telemetry.
+- Optional Arabic TTS (`AVSpeechSynthesizer`) pauses capture so the
+  reply cannot become the next command.
+- Barge-in / «الغي» cancels the in-flight local task and best-effort
+  `POST /control/cancel` when the server has it.
+- Voice confirm «أكّد» / «لا» for risky local commands or unmatched
+  server confirmations. Still no confirmation sheets.
+- Lock Screen / AirPods play-pause-stop via `MPRemoteCommandCenter`
+  while continuous listening is active (no Action button on this phone).
+- Keep-alive: `GET /control/health` if present, otherwise warmup.
+
+### Optional server extensions (backward compatible)
+
+| Endpoint | If missing |
+| --- | --- |
+| `GET /control/health` | client falls back to `/control/warmup` |
+| `POST /control/cancel` `{session_id,id?}` | local cancel still runs |
+| command field `normalized_text` | ignored |
+
+Custom macros live in UserDefaults (`control.macros.v1`): phrase →
+Shortcut name, URL scheme, or rewritten server command. Fuzzy match
+allows a 1–2 character ASR slip on phrases of 4+ characters.

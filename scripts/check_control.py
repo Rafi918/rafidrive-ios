@@ -75,8 +75,8 @@ check("control tab wired",
       "ControlView()" in read(APP / "RafiDriveUploaderApp.swift"))
 
 # Continuous mode + retry invariants (2026-12-27 lane A)
-check("continuous 1.4s silence segmentation",
-      "deadline: .now() + 1.4" in all_swift
+check("continuous adaptive silence segmentation",
+      "ControlPrefs.silenceTimeout" in all_swift
       and "onUtterance" in all_swift)
 check("continuous stop words + normalization",
       all(w in all_swift for w in ["كافي", "خلص", "انتهى"])
@@ -109,6 +109,51 @@ check("continuous interruption/route restart",
 check("silence timer only on changed transcript + utterance cap",
       "let changed = text != transcript" in all_swift
       and "utteranceStarted" in all_swift)
+check("audio tap format validated before install",
+      "format.sampleRate > 0" in all_swift
+      and "format.channelCount > 0" in all_swift)
+check("audio tap request guarded by lock",
+      "TapBox" in all_swift and "tapBox" in all_swift)
+check("push-to-talk start cancelled if finger lifts early",
+      "startGeneration" in all_swift)
+check("stop words match whole utterance only",
+      "Whole-utterance only" in all_swift
+      and "stopWords.contains(first)" not in all_swift)
+check("session owns speech so lock screen cannot kill listening",
+      "let speech = ControlSpeech()" in all_swift)
+check("pairing validates URL and 6-digit code",
+      "isValidPairingCode" in all_swift
+      and "isValidBaseURL(trimmed)" in all_swift)
+check("IPv6 private-host check requires a colon",
+      'host.contains(":")' in all_swift)
+check("confirmation awaited before continuous success haptic",
+      "return await answerConfirmation" in all_swift)
+check("tier-0 local router with server fallback",
+      "ControlLocalRouter" in all_swift
+      and "sendToServer" in all_swift
+      and "normalized_text" in all_swift)
+check("unrecognized speech is never dropped locally",
+      "Zero dead-ends" in all_swift)
+check("compound utterances are not half-executed",
+      "isCompound" in all_swift)
+check("iraqi dialect and ASR aliases",
+      "افتحلي" in all_swift and "وتساب" in all_swift
+      and "خابر" in all_swift and "دورلي" in all_swift)
+check("wake word gate",
+      "stripWakeWord" in all_swift and "wakeWordEnabled" in all_swift)
+check("arabic TTS coordinated with capture pause",
+      "AVSpeechSynthesizer" in all_swift
+      and "pauseCapture" in all_swift
+      and "resumeCapture" in all_swift)
+check("barge-in cancel phrases",
+      "isCancel" in all_swift and "cancelRemote" in all_swift)
+check("now playing remote commands",
+      "MPRemoteCommandCenter" in all_swift)
+check("fuzzy macro matching",
+      "levenshtein" in all_swift)
+check("voice confirm without sheets",
+      "awaitingVoiceConfirm" in all_swift
+      and "confirmationDialog" not in all_swift)
 
 # Signing surface untouched (hashes recorded 2026-12-27 pre-merge)
 expected = {

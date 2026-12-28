@@ -56,18 +56,63 @@ enum APIClient {
     /// instead of every screen paying a fresh handshake. 8 connections
     /// per host keeps a thumb grid fed over plain HTTP/1.1 on the LAN;
     /// over HTTPS URLSession multiplexes HTTP/2 streams itself.
+    private static let redirectGuard = TokenRedirectGuard()
     private static let controlSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         config.waitsForConnectivity = true
         config.httpMaximumConnectionsPerHost = 8
-        return URLSession(configuration: config)
+        // X-App-Token must never follow a 307 to another host.
+        return URLSession(configuration: config,
+                          delegate: redirectGuard,
+                          delegateQueue: nil)
     }()
+
+    private final class TokenRedirectGuard: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
 
     static func normalizedBase(_ raw: String) -> String {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while value.hasSuffix("/") { value.removeLast() }
         return value
+    }
+
+    /// https anywhere; http only to a private/LAN host. The old
+    /// prefix check accepted `http://192.168.evil.com` and rejected
+    /// a legitimate `http://10.x` Kali.
+    static func isAllowedServerURL(_ raw: String) -> Bool {
+        let trimmed = normalizedBase(raw)
+        guard !trimmed.isEmpty, trimmed.count <= 512,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(), !host.isEmpty,
+              url.user == nil, url.password == nil else { return false }
+        if scheme == "https" { return true }
+        guard scheme == "http" else { return false }
+        return isPrivateHost(host)
+    }
+
+    static func isPrivateHost(_ host: String) -> Bool {
+        if host == "localhost" || host.hasSuffix(".local") { return true }
+        if host.contains(":") {
+            return host == "::1" || host.hasPrefix("fe80:")
+                || host.hasPrefix("fc") || host.hasPrefix("fd")
+        }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) })
+        else { return false }
+        switch (parts[0], parts[1]) {
+        case (127, _), (10, _), (192, 168), (169, 254): return true
+        case (172, 16...31): return true
+        case (100, 64...127): return true
+        default: return false
+        }
     }
 
     // Last resolved route, shared by engine + gallery + trash. Without

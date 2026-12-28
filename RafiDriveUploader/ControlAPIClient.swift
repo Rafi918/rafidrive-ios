@@ -36,7 +36,7 @@ struct ControlAPIClient {
         var errorDescription: String? {
             switch self {
             case .notConfigured:
-                return "افتح إعدادات التحكم وأدخل الرابط والتوكن أولاً"
+                return "افتح إعدادات التحكم وأدخل الرابط ورمز الاقتران أولاً"
             case .badURL:
                 return "رابط التحكم غير صالح"
             case .commandTooLong:
@@ -144,6 +144,9 @@ struct ControlAPIClient {
     }
 
     private let session: URLSession
+    /// One session for pairing so a save-tap does not leak a new
+    /// URLSession (and its delegate) on every attempt.
+    private static let pairingClient = ControlAPIClient()
 
     init(session: URLSession = ControlAPIClient.makeSession()) {
         self.session = session
@@ -235,6 +238,12 @@ struct ControlAPIClient {
     /// (pre-connect failure / 429): a consumed code is never resent.
     static func pair(base: String, code: String) async throws -> String {
         let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
+        guard ControlEndpointValidator.isValidBaseURL(trimmed) else {
+            throw APIError.badURL
+        }
+        guard ControlEndpointValidator.isValidPairingCode(code) else {
+            throw APIError.http(400, "رمز الاقتران غير صالح")
+        }
         guard let url = URL(string: "\(trimmed)/control/pair") else {
             throw APIError.badURL
         }
@@ -244,7 +253,7 @@ struct ControlAPIClient {
                          forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(
             withJSONObject: ["code": code])
-        let client = ControlAPIClient()
+        let client = ControlAPIClient.pairingClient
         var attempt = 0
         while true {
             attempt += 1
@@ -303,12 +312,48 @@ struct ControlAPIClient {
         guard text.count <= 2000 else { throw APIError.commandTooLong }
         // One key per command, identical across its retries.
         let key = UUID().uuidString
+        // Extra fields are ignored by today's Kali server; a future
+        // agent can use the normalized transcript without a protocol bump.
         return try await post(path: "control/command",
                        body: ["session_id": sessionID, "source": source,
                               "text": text, "explicit": true,
+                              "normalized_text": ControlPhrase.normalize(text),
                               "id": key, "idempotency_key": key],
                        timeout: 120, policy: .neverDuplicate,
                        onRetry: onRetry)
+    }
+
+    /// Optional keep-alive. Old servers that only know `/control/warmup`
+    /// still work: a 404 here falls back to warmup at the session layer.
+    func health() async -> Bool {
+        guard ControlKeychain.isConfigured,
+              let base = ControlKeychain.baseURL,
+              ControlEndpointValidator.isValidBaseURL(base),
+              let token = ControlKeychain.token else { return false }
+        let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
+        guard let url = URL(string: "\(trimmed)/control/health") else { return false }
+        var request = URLRequest(url: url, timeoutInterval: 6)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (_, response) = try await session.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            return (200..<300).contains(code)
+        } catch {
+            return false
+        }
+    }
+
+    /// Optional mid-flight cancel. Ignored when the server has no
+    /// `/control/cancel` — local Task cancellation still happens.
+    func cancelRemote(sessionID: String, commandID: String?) async {
+        guard ControlKeychain.isConfigured,
+              let base = ControlKeychain.baseURL,
+              ControlEndpointValidator.isValidBaseURL(base) else { return }
+        var body: [String: Any] = ["session_id": sessionID]
+        if let commandID { body["id"] = commandID }
+        _ = try? await post(path: "control/cancel", body: body,
+                            timeout: 8, policy: .idempotent, onRetry: nil)
     }
 
     func confirm(sessionID: String, confirmationID: String,

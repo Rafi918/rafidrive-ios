@@ -101,8 +101,7 @@ final class ShareModel: ObservableObject {
         return await withCheckedContinuation { continuation in
             provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, error in
                 guard let url else {
-                    continuation.resume(returning: (nil, error?.localizedDescription
-                        ?? "تعذّر قراءة الملف المشارك."))
+                    continuation.resume(returning: (nil, "تعذّر قراءة الملف المشارك."))
                     return
                 }
                 do {
