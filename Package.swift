@@ -10,7 +10,7 @@ let package = Package(
     targets: [
         .target(
             name: "RafiDriveCore",
-            path: "../SharedCore",
+            path: "SharedCore",
             sources: [
                 "EndpointValidator.swift",
                 "FileNameSafety.swift",
@@ -22,7 +22,7 @@ let package = Package(
         .testTarget(
             name: "RafiDriveCoreTests",
             dependencies: ["RafiDriveCore"],
-            path: "Tests"
+            path: "RafiDriveCore/Tests"
         ),
     ]
 )

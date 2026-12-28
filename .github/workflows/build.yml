@@ -46,7 +46,7 @@ jobs:
       - name: Control static checks
         run: python3 scripts/check_control.py
       - name: Run production Swift logic tests
-        run: swift test --package-path RafiDriveCore
+        run: swift test
       - name: Generate Xcode project
         run: |
           set -euo pipefail
