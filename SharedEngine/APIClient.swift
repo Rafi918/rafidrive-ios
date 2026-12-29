@@ -62,7 +62,28 @@ enum APIClient {
         config.timeoutIntervalForRequest = 30
         config.waitsForConnectivity = true
         config.httpMaximumConnectionsPerHost = 8
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         // X-App-Token must never follow a 307 to another host.
+        return URLSession(configuration: config,
+                          delegate: redirectGuard,
+                          delegateQueue: nil)
+    }()
+
+    /// Dedicated session for vault file downloads so a large original
+    /// does not share the gallery control session's connection budget.
+    private static let downloadSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 120
+        config.timeoutIntervalForResource = 7 * 24 * 3600
+        config.waitsForConnectivity = true
+        config.allowsCellularAccess = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
+        config.httpMaximumConnectionsPerHost = TransferSupport.connectionsPerHost
+        config.networkServiceType = .responsiveData
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config,
                           delegate: redirectGuard,
                           delegateQueue: nil)
@@ -516,35 +537,166 @@ enum APIClient {
         }
     }
 
-    /// Full download to a temp file (for share sheet / save). Foreground
-    /// session; the server streams decrypted chunks with Range support.
+    /// Full download to a temp file (for share sheet / save). Large
+    /// vault files use parallel Range requests — Kali already serves
+    /// 206 + ETag — then assemble with a size check. Small files stay
+    /// single-stream. Token never follows a redirect.
     static func downloadFile(base: String, token: String,
                              file: RemoteFile) async throws -> URL {
         guard let url = fileURL(base: base, id: file.id, what: "download")
         else { throw APIError.badResponse }
+        let destination = try vaultDownloadDestination(name: file.name)
+        if file.size >= TransferSupport.downloadSegmentThreshold {
+            do {
+                try await downloadRanged(url: url, token: token,
+                                         expectedSize: file.size,
+                                         destination: destination)
+                return destination
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                // Range path failed: fall back to one stream rather
+                // than failing a share/save the user is waiting on.
+            }
+        }
         var request = URLRequest(url: url)
         request.timeoutInterval = 3600
         request.setValue(token, forHTTPHeaderField: "X-App-Token")
-        let (tempURL, response) = try await controlSession.download(for: request)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let (tempURL, response) = try await downloadSession.download(for: request)
         guard let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else {
             throw APIError.http((response as? HTTPURLResponse)?.statusCode ?? 0, "")
         }
+        try FileManager.default.moveItem(at: tempURL, to: destination)
+        if file.size > 0 {
+            let size = (try? FileManager.default.attributesOfItem(
+                atPath: destination.path)[.size] as? Int64) ?? -1
+            if size != file.size {
+                try? FileManager.default.removeItem(at: destination)
+                throw APIError.badResponse
+            }
+        }
+        return destination
+    }
+
+    private static func vaultDownloadDestination(name: String) throws -> URL {
         // Unique directory per download + leaf name only: a server
         // name containing "../" must not escape the downloads folder
         // (removeItem below would delete whatever it pointed at),
         // and concurrent downloads of same-named files must not
         // delete each other's result before the share sheet reads it.
-        let leaf = (file.name as NSString).lastPathComponent
+        let leaf = (name as NSString).lastPathComponent
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("rafidrive-downloads", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory,
                                                 withIntermediateDirectories: true)
-        let destination = directory
-            .appendingPathComponent(leaf.isEmpty ? "file" : leaf)
-        try FileManager.default.moveItem(at: tempURL, to: destination)
-        return destination
+        return directory.appendingPathComponent(leaf.isEmpty ? "file" : leaf)
+    }
+
+    private static func downloadRanged(url: URL, token: String,
+                                       expectedSize: Int64,
+                                       destination: URL) async throws {
+        var probe = URLRequest(url: url, timeoutInterval: 20)
+        probe.httpMethod = "HEAD"
+        probe.setValue(token, forHTTPHeaderField: "X-App-Token")
+        let (_, probeResponse) = try await downloadSession.data(for: probe)
+        guard let http = probeResponse as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            throw APIError.http((probeResponse as? HTTPURLResponse)?.statusCode ?? 0, "")
+        }
+        let total = http.expectedContentLength > 0
+            ? http.expectedContentLength : expectedSize
+        let rangesOK = (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "")
+            .lowercased().contains("bytes")
+        guard total >= TransferSupport.downloadSegmentThreshold, rangesOK else {
+            throw APIError.badResponse
+        }
+        let etag = TransferSupport.strongETag(http.value(forHTTPHeaderField: "ETag"))
+        let plan = TransferSupport.segmentPlan(total: total)
+        let partsDir = destination.deletingLastPathComponent()
+            .appendingPathComponent("parts", isDirectory: true)
+        try FileManager.default.createDirectory(at: partsDir,
+                                                withIntermediateDirectories: true)
+        try await withThrowingTaskGroup(of: (Int, URL).self) { group in
+            var next = 0
+            var inflight = 0
+            func enqueue() {
+                while inflight < TransferSupport.connectionsPerHost, next < plan.count {
+                    let index = next
+                    let segment = plan[index]
+                    next += 1
+                    inflight += 1
+                    group.addTask {
+                        let part = try await fetchRange(
+                            url: url, token: token, etag: etag,
+                            start: segment.start, end: segment.end,
+                            directory: partsDir, index: index)
+                        return (index, part)
+                    }
+                }
+            }
+            enqueue()
+            var received = 0
+            while inflight > 0, let (_, _) = try await group.next() {
+                inflight -= 1
+                received += 1
+                enqueue()
+            }
+            guard received == plan.count else { throw APIError.badResponse }
+        }
+        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        let writer = try FileHandle(forWritingTo: destination)
+        defer { try? writer.close() }
+        try writer.truncate(atOffset: 0)
+        for index in plan.indices {
+            let part = partsDir.appendingPathComponent("\(index).part")
+            let reader = try FileHandle(forReadingFrom: part)
+            while let chunk = try reader.read(upToCount: 8 * 1024 * 1024),
+                  !chunk.isEmpty {
+                try writer.write(contentsOf: chunk)
+            }
+            try? reader.close()
+        }
+        try writer.close()
+        let size = (try? FileManager.default.attributesOfItem(
+            atPath: destination.path)[.size] as? Int64) ?? -1
+        try? FileManager.default.removeItem(at: partsDir)
+        guard size == total else { throw APIError.badResponse }
+    }
+
+    private static func fetchRange(url: URL, token: String, etag: String?,
+                                   start: Int64, end: Int64,
+                                   directory: URL, index: Int) async throws -> URL {
+        var request = URLRequest(url: url, timeoutInterval: 3600)
+        request.setValue(token, forHTTPHeaderField: "X-App-Token")
+        request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let etag { request.setValue(etag, forHTTPHeaderField: "If-Range") }
+        let (temp, response) = try await downloadSession.download(for: request)
+        guard let http = response as? HTTPURLResponse else { throw APIError.badResponse }
+        if http.statusCode == 200 {
+            // Server ignored Range: caller falls back to single stream.
+            throw APIError.badResponse
+        }
+        guard http.statusCode == 206,
+              TransferSupport.rangeMatches(
+                header: http.value(forHTTPHeaderField: "Content-Range"),
+                start: start, end: end) else {
+            throw APIError.http(http.statusCode, "")
+        }
+        if let etag,
+           let got = TransferSupport.strongETag(http.value(forHTTPHeaderField: "ETag")),
+           got != etag {
+            throw APIError.badResponse
+        }
+        let part = directory.appendingPathComponent("\(index).part")
+        try? FileManager.default.removeItem(at: part)
+        try FileManager.default.moveItem(at: temp, to: part)
+        let size = (try? FileManager.default.attributesOfItem(
+            atPath: part.path)[.size] as? Int64) ?? -1
+        guard size == end - start + 1 else { throw APIError.badResponse }
+        return part
     }
 
     private struct ShareRequest: Encodable {

@@ -436,11 +436,33 @@ struct GalleryView: View {
         defer { busy = false }
         var urls: [URL] = []
         var failures = 0
-        for file in files where checked.contains(file.id) {
-            do {
-                urls.append(try await APIClient.downloadFile(
-                    base: base, token: token, file: file))
-            } catch { failures += 1 }
+        let selected = files.filter { checked.contains($0.id) }
+        // Two vault originals at a time: serial downloads left the
+        // LAN idle between files; unbounded parallel would stampede
+        // the Kali decrypt cache.
+        var index = 0
+        while index < selected.count {
+            let batch = Array(selected[index..<min(index + 2, selected.count)])
+            await withTaskGroup(of: Result<URL, Error>.self) { group in
+                for file in batch {
+                    group.addTask {
+                        do {
+                            let url = try await APIClient.downloadFile(
+                                base: base, token: token, file: file)
+                            return .success(url)
+                        } catch {
+                            return .failure(error)
+                        }
+                    }
+                }
+                for await result in group {
+                    switch result {
+                    case .success(let url): urls.append(url)
+                    case .failure: failures += 1
+                    }
+                }
+            }
+            index += batch.count
         }
         if failures > 0 {
             errorText = "ما نزّل \(failures) ملف، حاول ثانية"

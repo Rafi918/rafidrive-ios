@@ -11,14 +11,15 @@ enum SharedConstants {
     static let keychainService = "me.devrafi.rafidrive.credentials"
 
     /// Files at or below this size go through the one-shot endpoint.
-    static let oneShotLimit: Int64 = 8 * 1024 * 1024
+    static let oneShotLimit: Int64 = TransferSupport.oneShotLimit
     /// Default chunk size; the server may override it in the init response.
+    /// The live engine then lifts 8 MiB advertisements to 16 MiB because
+    /// the current Kali server accepts `MAX_CHUNK_BYTES` of 16 MiB.
     static let defaultChunkSize: Int64 = 8 * 1024 * 1024
-    /// Parallel chunk connections per host. 6 (browser-class) fills a
-    /// LAN link and a high-latency tunnel better than 4 without flooding
-    /// the Kali server or the background daemon; over the tunnel HTTP/2
-    /// multiplexes streams on fewer connections anyway.
-    static let maxParallelChunks = 6
+    /// Parallel chunk connections per host. LAN to Kali is HTTP/1.1, so
+    /// 8 sockets fill the link better than the historical 4–6 without
+    /// flooding the Kali `ThreadingHTTPServer`.
+    static let maxParallelChunks = TransferSupport.connectionsPerHost
 
     /// LAN address of the Kali server. Tried first with a short timeout;
     /// the tunnel URL from Keychain is the fallback.

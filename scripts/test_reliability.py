@@ -495,5 +495,97 @@ class WakeAndMacroTests(unittest.TestCase):
         self.assertIsNone(fuzzy_macro("شي ثاني", ["وضع السيارة"]))
 
 
+# --- Transfer speed + Live Activity dismissal mirrors --------------------
+
+MAX_UPLOAD_CHUNK = 16 * 1024 * 1024
+ONE_SHOT_LIMIT = 32 * 1024 * 1024
+DOWNLOAD_SEGMENT = 32 * 1024 * 1024
+
+
+def preferred_upload_chunk_size(advertised: int) -> int:
+    if advertised <= 0:
+        return MAX_UPLOAD_CHUNK
+    if advertised < MAX_UPLOAD_CHUNK:
+        return MAX_UPLOAD_CHUNK
+    return advertised
+
+
+def parse_content_range(header: str | None):
+    if not header:
+        return None
+    value = header.strip()
+    if value.lower().startswith("bytes "):
+        value = value[6:]
+    parts = value.split("/", 1)
+    bounds = parts[0].split("-")
+    if len(bounds) != 2:
+        return None
+    start, end = int(bounds[0]), int(bounds[1])
+    if start < 0 or end < start:
+        return None
+    total = None
+    if len(parts) == 2 and parts[1] != "*":
+        total = int(parts[1])
+    return start, end, total
+
+
+def range_matches(header: str | None, start: int, end: int) -> bool:
+    parsed = parse_content_range(header)
+    return parsed is not None and parsed[0] == start and parsed[1] == end
+
+
+def segment_plan(total: int, target: int = DOWNLOAD_SEGMENT):
+    if total <= 0:
+        return []
+    segments = []
+    start = 0
+    while start < total:
+        end = min(total - 1, start + target - 1)
+        segments.append((start, end))
+        start = end + 1
+    return segments
+
+
+def live_activity_should_stay(states: list[str], kind: str) -> bool:
+    if kind == "upload":
+        return any(state in {"queued", "uploading"} for state in states)
+    return any(state in {"queued", "downloading"} for state in states)
+
+
+class TransferSpeedTests(unittest.TestCase):
+    def test_advertised_8mib_lifts_to_16mib(self) -> None:
+        self.assertEqual(preferred_upload_chunk_size(8 * 1024 * 1024), MAX_UPLOAD_CHUNK)
+
+    def test_larger_server_chunk_is_honoured(self) -> None:
+        self.assertEqual(preferred_upload_chunk_size(32 * 1024 * 1024), 32 * 1024 * 1024)
+
+    def test_content_range_and_segment_plan(self) -> None:
+        self.assertEqual(parse_content_range("bytes 0-31/100"), (0, 31, 100))
+        self.assertTrue(range_matches("bytes 32-63/100", 32, 63))
+        self.assertFalse(range_matches("bytes 0-10/100", 0, 11))
+        plan = segment_plan(100, target=32)
+        self.assertEqual(plan[0], (0, 31))
+        self.assertEqual(plan[-1][1], 99)
+        covered = sum(end - start + 1 for start, end in plan)
+        self.assertEqual(covered, 100)
+
+    def test_oneshot_limit_is_32mib(self) -> None:
+        self.assertEqual(ONE_SHOT_LIMIT, 32 * 1024 * 1024)
+
+
+class LiveActivityDismissalTests(unittest.TestCase):
+    def test_upload_activity_ends_when_idle(self) -> None:
+        self.assertFalse(live_activity_should_stay(["done", "failed", "paused"], "upload"))
+        self.assertFalse(live_activity_should_stay([], "upload"))
+
+    def test_upload_activity_stays_while_queue_moves(self) -> None:
+        self.assertTrue(live_activity_should_stay(["done", "uploading"], "upload"))
+        self.assertTrue(live_activity_should_stay(["queued"], "upload"))
+
+    def test_download_activity_ends_when_idle(self) -> None:
+        self.assertFalse(live_activity_should_stay(["done", "paused", "failed"], "download"))
+        self.assertTrue(live_activity_should_stay(["downloading"], "download"))
+
+
 if __name__ == "__main__":
     unittest.main()
