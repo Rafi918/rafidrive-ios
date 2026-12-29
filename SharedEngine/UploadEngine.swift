@@ -687,9 +687,12 @@ final class UploadEngine: NSObject, ObservableObject {
             }
             let size = items.first(where: { $0.id == itemID })?.size ?? 0
             let name = items.first(where: { $0.id == itemID })?.name ?? ""
+            // `await` cannot sit inside `||` — Swift treats that as an
+            // autoclosure, which does not support concurrency.
+            let existsRemotely = await APIClient.existsOnServer(
+                base: base, token: token, hash: hash, size: size)
             if alreadyInQueue || UploadedRegistry.contains(hash: hash)
-                || (await APIClient.existsOnServer(
-                    base: base, token: token, hash: hash, size: size)) {
+                || existsRemotely {
                 guard isStillActive(itemID, generation: generation) else { return }
                 UploadedRegistry.record(hash: hash, name: name, size: size)
                 cancelTasks(for: itemID)
@@ -920,41 +923,34 @@ final class UploadEngine: NSObject, ObservableObject {
         let generation = scheduleGeneration[itemID] ?? 0
         Task { [weak self] in
             guard let self else { return }
-            var claimed: Set<Int64> = []
-            var queue = offsets
             let window = capped ? 1 : SharedConstants.maxParallelChunks
             var sliceError: Error?
 
             await withTaskGroup(of: (Int64, Int64, Result<URL, Error>).self) { group in
+                var claimed: Set<Int64> = []
+                var queue = offsets
                 var active = 0
 
-                func enqueueAvailable() {
-                    guard sliceError == nil else { return }
-                    guard self.scheduleGeneration[itemID] ?? 0 == generation,
-                          let item = self.items.first(where: { $0.id == itemID }),
-                          item.state == .uploading,
-                          self.activeItemIDs.contains(itemID),
-                          item.localURL != nil else { return }
-                    while active < window, !queue.isEmpty {
-                        let offset = queue.removeFirst()
-                        claimed.insert(offset)
-                        let length = item.chunkLength(at: offset)
-                        let localURL = item.localURL!
-                        active += 1
-                        group.addTask {
-                            do {
-                                let url = try Self.sliceChunk(
-                                    of: localURL, itemID: itemID,
-                                    offset: offset, length: length)
-                                return (offset, length, .success(url))
-                            } catch {
-                                return (offset, length, .failure(error))
-                            }
+                // Nested functions inside withTaskGroup are nonisolated,
+                // so the next batch is chosen on the MainActor helper.
+                for slice in self.nextSliceBatch(
+                    itemID: itemID, generation: generation, window: window,
+                    active: active, queue: &queue, claimed: &claimed) {
+                    active += 1
+                    let localURL = slice.localURL
+                    let offset = slice.offset
+                    let length = slice.length
+                    group.addTask {
+                        do {
+                            let url = try Self.sliceChunk(
+                                of: localURL, itemID: itemID,
+                                offset: offset, length: length)
+                            return (offset, length, .success(url))
+                        } catch {
+                            return (offset, length, .failure(error))
                         }
                     }
                 }
-
-                enqueueAvailable()
                 while active > 0, let finished = await group.next() {
                     active -= 1
                     let (offset, length, result) = finished
@@ -991,11 +987,28 @@ final class UploadEngine: NSObject, ObservableObject {
                         task.resume()
                         self.pendingChunkOffsets[itemID]?.removeAll { $0 == offset }
                     }
-                    if capped { continue }
+                    if capped || sliceError != nil { continue }
                     let remaining = (self.pendingChunkOffsets[itemID] ?? [])
                         .filter { !claimed.contains($0) && !queue.contains($0) }
                     queue.append(contentsOf: remaining)
-                    enqueueAvailable()
+                    for slice in self.nextSliceBatch(
+                        itemID: itemID, generation: generation, window: window,
+                        active: active, queue: &queue, claimed: &claimed) {
+                        active += 1
+                        let localURL = slice.localURL
+                        let nextOffset = slice.offset
+                        let nextLength = slice.length
+                        group.addTask {
+                            do {
+                                let url = try Self.sliceChunk(
+                                    of: localURL, itemID: itemID,
+                                    offset: nextOffset, length: nextLength)
+                                return (nextOffset, nextLength, .success(url))
+                            } catch {
+                                return (nextOffset, nextLength, .failure(error))
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1017,6 +1030,29 @@ final class UploadEngine: NSObject, ObservableObject {
                 await self.finishChunked(itemID: itemID, base: base, token: token)
             }
         }
+    }
+
+    /// Next chunk files to slice, capped by the in-flight window.
+    /// Lives on the MainActor so the task-group closure does not need
+    /// a nested function (those are nonisolated and cannot read the queue).
+    private func nextSliceBatch(itemID: UUID, generation: Int, window: Int,
+                                active: Int, queue: inout [Int64],
+                                claimed: inout Set<Int64>)
+        -> [(offset: Int64, length: Int64, localURL: URL)] {
+        guard scheduleGeneration[itemID] ?? 0 == generation,
+              let item = items.first(where: { $0.id == itemID }),
+              item.state == .uploading,
+              activeItemIDs.contains(itemID),
+              let localURL = item.localURL else { return [] }
+        var batch: [(offset: Int64, length: Int64, localURL: URL)] = []
+        var slots = active
+        while slots < window, !queue.isEmpty {
+            let offset = queue.removeFirst()
+            claimed.insert(offset)
+            batch.append((offset, item.chunkLength(at: offset), localURL))
+            slots += 1
+        }
+        return batch
     }
 
     /// Replay a schedule request that arrived mid-slicing. Returns
