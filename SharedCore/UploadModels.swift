@@ -57,7 +57,13 @@ struct UploadItem: Identifiable, Codable, Equatable {
     /// relaunch can resume verification without re-uploading.
     var serverJobID: String? = nil
 
-    var isChunked: Bool { size > SharedConstants.oneShotLimit }
+    /// Honour the size stored on the item so a queue written under the
+    /// old 8 MiB one-shot limit still resumes as one-shot, while new
+    /// items use the current 32 MiB threshold.
+    var isChunked: Bool {
+        if uploadID != nil { return true }
+        return size > SharedConstants.oneShotLimit
+    }
 
     var progress: Double {
         guard size > 0 else { return state == .done ? 1 : 0 }

@@ -9,13 +9,16 @@ import UIKit
 
 /// Background upload engine, shared by the app and the Share Extension.
 ///
-/// - One file at a time; a chunked file sends up to 4 chunks in parallel.
+/// - Every ready file starts immediately; a chunked file keeps up to
+///   8 chunk uploads in flight. Extra tasks wait in the daemon.
 /// - All data transfer runs on a background URLSession, so uploads continue
 ///   after leaving the app and survive process death (taskDescription
 ///   carries the queue metadata needed to re-attach on relaunch).
-/// - Small files (<= 8 MiB) use the one-shot endpoint directly from the
-///   inbox file. Large files are sliced into temp chunk files, because
+/// - Files <= 32 MiB use the one-shot endpoint directly from the
+///   inbox file. Larger files are sliced into temp chunk files, because
 ///   background upload tasks must read from a file, not from memory.
+///   Each slice starts uploading the moment it lands — slicing no
+///   longer waits for a whole parallel batch before the first byte.
 @MainActor
 final class UploadEngine: NSObject, ObservableObject {
     static let shared = UploadEngine()
@@ -108,10 +111,14 @@ final class UploadEngine: NSObject, ObservableObject {
             config.sharedContainerIdentifier = SharedConstants.appGroupID
         }
         config.allowsCellularAccess = true
+        config.allowsExpensiveNetworkAccess = true
+        // Low Data Mode must not throttle a user-started upload.
+        config.allowsConstrainedNetworkAccess = true
         config.waitsForConnectivity = true
         config.httpMaximumConnectionsPerHost = SharedConstants.maxParallelChunks
+        config.networkServiceType = .responsiveData
         // Hand over between Wi-Fi and cellular instead of failing the
-        // chunk and re-sending 8 MiB from zero. (Handover needs no
+        // chunk and re-sending from zero. (Handover needs no
         // special entitlement; aggregate would.)
         config.multipathServiceType = .handover
         // Idle timeout, not total: a stalled connection gets 2 minutes
@@ -141,6 +148,10 @@ final class UploadEngine: NSObject, ObservableObject {
         #endif
         startWatchdog()
         resumeQueue()
+        // A previous process may have left the lock-screen Live
+        // Activity up after the queue went idle (background relaunch
+        // never re-adopted `liveActivity`, so end() was a no-op).
+        reconcileLiveActivity()
     }
 
     // MARK: - Derived state
@@ -343,6 +354,7 @@ final class UploadEngine: NSObject, ObservableObject {
         persist()
         updateWidgetSnapshot(force: true)
         refreshWaitReasons()
+        reconcileLiveActivity()
     }
 
     /// Called on launch, on foreground, and from the BGAppRefreshTask.
@@ -383,7 +395,7 @@ final class UploadEngine: NSObject, ObservableObject {
                     }
                 }
                 self.persist()
-                if self.hasActiveWork { self.startLiveActivityIfNeeded() }
+                self.reconcileLiveActivity()
                 for id in verifyIDs {
                     Task { await self.verifyStored(id) }
                 }
@@ -656,6 +668,42 @@ final class UploadEngine: NSObject, ObservableObject {
                 || (scheduleGeneration[itemID] ?? 0) == generation)
     }
 
+    /// Finish SHA-256 after a large upload has already started.
+    /// A duplicate hit cancels the in-flight tasks; a miss is a no-op.
+    private func hashAndMaybeSkip(itemID: UUID, localURL: URL, base: String,
+                                  token: String, generation: Int) async {
+        do {
+            let hash = try await Task.detached(priority: .utility) {
+                try FileHasher.sha256(of: localURL)
+            }.value
+            guard isStillActive(itemID, generation: generation) else { return }
+            if items.first(where: { $0.id == itemID })?.contentHash == nil {
+                updateItem(itemID) { $0.contentHash = hash }
+                persist()
+            }
+            let alreadyInQueue = items.contains {
+                $0.id != itemID && $0.contentHash == hash
+                    && ($0.state == .done || $0.state == .duplicate)
+            }
+            let size = items.first(where: { $0.id == itemID })?.size ?? 0
+            let name = items.first(where: { $0.id == itemID })?.name ?? ""
+            // `await` cannot sit inside `||` — Swift treats that as an
+            // autoclosure, which does not support concurrency.
+            let existsRemotely = await APIClient.existsOnServer(
+                base: base, token: token, hash: hash, size: size)
+            if alreadyInQueue || UploadedRegistry.contains(hash: hash)
+                || existsRemotely {
+                guard isStillActive(itemID, generation: generation) else { return }
+                UploadedRegistry.record(hash: hash, name: name, size: size)
+                cancelTasks(for: itemID)
+                markDuplicate(itemID)
+            }
+        } catch {
+            // Hash failure must not kill a live transfer; verification
+            // retries the fingerprint before the inbox copy is deleted.
+        }
+    }
+
     private func startUpload(itemID: UUID) async {
         guard let item = items.first(where: { $0.id == itemID }),
               item.state == .uploading, activeItemIDs.contains(itemID) else { return }
@@ -674,11 +722,12 @@ final class UploadEngine: NSObject, ObservableObject {
             // delaying every upload start for no reason.
             async let resolvedTask = resolveBase()
             // Dedup before transfer (Immich/Nextcloud pattern): fingerprint
-            // locally, skip if this content was already uploaded — checked
-            // against the local registry, finished queue items, and an
-            // optional server probe. Hashing gates the start, so it runs
-            // at user-initiated priority, not utility.
-            if item.contentHash == nil, let localURL = item.localURL {
+            // locally, skip if this content was already uploaded. Small
+            // files still hash first — SHA-256 of a photo is cheap.
+            // Large files hash in parallel with the transfer so a 4 GB
+            // video does not sit at 0% while the flash is read twice.
+            if item.contentHash == nil, let localURL = item.localURL,
+               item.size <= TransferSupport.hashBeforeUploadLimit {
                 let hash = try await Task.detached(priority: .userInitiated) {
                     try FileHasher.sha256(of: localURL)
                 }.value
@@ -701,13 +750,31 @@ final class UploadEngine: NSObject, ObservableObject {
             connection = resolved.kind
             lastProgressAt[itemID] = Date()
             guard isStillActive(itemID, generation: generation) else { return }
-            if let hash,
-               await APIClient.existsOnServer(base: resolved.base, token: token,
-                                              hash: hash, size: item.size) {
-                guard isStillActive(itemID, generation: generation) else { return }
-                UploadedRegistry.record(hash: hash, name: item.name, size: item.size)
-                markDuplicate(itemID)
-                return
+            // Dedup probe must not gate the first byte. A hit cancels
+            // the in-flight transfer; a miss/timeout just uploads.
+            if let hash {
+                let base = resolved.base
+                let size = item.size
+                let name = item.name
+                Task { [weak self] in
+                    let exists = await APIClient.existsOnServer(
+                        base: base, token: token, hash: hash, size: size)
+                    guard let self, exists,
+                          self.isStillActive(itemID, generation: generation)
+                    else { return }
+                    UploadedRegistry.record(hash: hash, name: name, size: size)
+                    self.cancelTasks(for: itemID)
+                    self.markDuplicate(itemID)
+                }
+            } else if item.size > TransferSupport.hashBeforeUploadLimit,
+                      let localURL = item.localURL {
+                // Large file: hash while bytes fly, then probe.
+                Task { [weak self] in
+                    await self?.hashAndMaybeSkip(
+                        itemID: itemID, localURL: localURL,
+                        base: resolved.base, token: token,
+                        generation: generation)
+                }
             }
             // Fresh snapshot: the entry copy may predate an edit.
             guard let fresh = items.first(where: { $0.id == itemID }),
@@ -741,7 +808,8 @@ final class UploadEngine: NSObject, ObservableObject {
         // Small files jump the daemon queue ahead of a big file's chunk
         // backlog: finishing ten photos feels faster than inching one
         // video, and total bytes moved are the same.
-        task.priority = 0.75
+        task.priority = URLSessionTask.highPriority
+        task.countOfBytesClientExpectsToSend = item.size
         inflight[task.taskIdentifier] = meta
         task.resume()
     }
@@ -752,10 +820,14 @@ final class UploadEngine: NSObject, ObservableObject {
         if current.uploadID == nil {
             let initResult = try await APIClient.initUpload(base: base, token: token, item: current)
             current.uploadID = initResult.uploadID
-            current.chunkSize = initResult.chunkSize
+            // Server advertises 8 MiB; it accepts 16 MiB. Use the
+            // larger piece unless a later 413 forces a fallback.
+            let chunk = TransferSupport.preferredUploadChunkSize(
+                advertised: initResult.chunkSize)
+            current.chunkSize = chunk
             updateItem(item.id) {
                 $0.uploadID = initResult.uploadID
-                $0.chunkSize = initResult.chunkSize
+                $0.chunkSize = chunk
             }
             persist()
         }
@@ -840,8 +912,9 @@ final class UploadEngine: NSObject, ObservableObject {
                       base: base, token: token, capped: false)
     }
 
-    /// Slice `offsets` off the main actor (bounded parallel batches)
-    /// and start an upload task per finished slice. Offsets stay in
+    /// Slice `offsets` off the main actor and start each upload the
+    /// moment THAT slice lands. The previous loop waited for a whole
+    /// batch of slices before the first byte moved. Offsets stay in
     /// pendingChunkOffsets until their task exists, so the completion
     /// handler can never declare the file finished mid-slicing.
     private func sliceAndStart(itemID: UUID, offsets: [Int64],
@@ -850,78 +923,106 @@ final class UploadEngine: NSObject, ObservableObject {
         let generation = scheduleGeneration[itemID] ?? 0
         Task { [weak self] in
             guard let self else { return }
-            var claimed: Set<Int64> = []
-            var queue = offsets
-            while !queue.isEmpty {
-                guard self.scheduleGeneration[itemID] ?? 0 == generation,
-                      let item = self.items.first(where: { $0.id == itemID }),
-                      item.state == .uploading,
-                      self.activeItemIDs.contains(itemID),
-                      let uploadID = item.uploadID,
-                      let localURL = item.localURL else { break }
-                let batch = Array(queue.prefix(SharedConstants.maxParallelChunks))
-                queue.removeFirst(batch.count)
-                claimed.formUnion(batch)
-                let jobs = batch.map { offset in
-                    (offset: offset, length: item.chunkLength(at: offset),
-                     job: Task.detached(priority: .userInitiated) {
-                         try Self.sliceChunk(of: localURL, itemID: itemID,
-                                             offset: offset,
-                                             length: item.chunkLength(at: offset))
-                     })
+            let window = capped ? 1 : SharedConstants.maxParallelChunks
+            var sliceError: Error?
+
+            await withTaskGroup(of: (Int64, Int64, Result<URL, Error>).self) { group in
+                var claimed: Set<Int64> = []
+                var queue = offsets
+                var active = 0
+
+                // Nested functions inside withTaskGroup are nonisolated,
+                // so the next batch is chosen on the MainActor helper.
+                for slice in self.nextSliceBatch(
+                    itemID: itemID, generation: generation, window: window,
+                    active: active, queue: &queue, claimed: &claimed) {
+                    active += 1
+                    let localURL = slice.localURL
+                    let offset = slice.offset
+                    let length = slice.length
+                    group.addTask {
+                        do {
+                            let url = try Self.sliceChunk(
+                                of: localURL, itemID: itemID,
+                                offset: offset, length: length)
+                            return (offset, length, .success(url))
+                        } catch {
+                            return (offset, length, .failure(error))
+                        }
+                    }
                 }
-                var sliceError: Error?
-                for entry in jobs {
-                    do {
-                        let chunkURL = try await entry.job.value
+                while active > 0, let finished = await group.next() {
+                    active -= 1
+                    let (offset, length, result) = finished
+                    switch result {
+                    case .failure(let error):
+                        sliceError = error
+                    case .success(let chunkURL):
                         guard self.scheduleGeneration[itemID] ?? 0 == generation,
-                              self.items.first(where: { $0.id == itemID })?.state == .uploading,
-                              self.activeItemIDs.contains(itemID) else {
-                            // Paused/removed/failed while slicing:
-                            // drop the slice, create nothing.
+                              let item = self.items.first(where: { $0.id == itemID }),
+                              item.state == .uploading,
+                              self.activeItemIDs.contains(itemID),
+                              let uploadID = item.uploadID else {
                             self.deleteChunkFile(chunkURL.lastPathComponent)
                             continue
                         }
                         guard let request = APIClient.chunkRequest(
                             base: base, token: token, uploadID: uploadID,
-                            offset: entry.offset)
-                        else { throw APIError.badResponse }
+                            offset: offset)
+                        else {
+                            sliceError = APIError.badResponse
+                            self.deleteChunkFile(chunkURL.lastPathComponent)
+                            continue
+                        }
                         let task = self.session.uploadTask(with: request,
                                                            fromFile: chunkURL)
                         let meta = TaskMeta(itemID: itemID, kind: .chunk,
-                                            offset: entry.offset,
-                                            length: entry.length,
+                                            offset: offset, length: length,
                                             chunkFileName: chunkURL.lastPathComponent)
                         task.taskDescription = meta.encoded
+                        task.priority = URLSessionTask.highPriority
+                        task.countOfBytesClientExpectsToSend = length
                         self.inflight[task.taskIdentifier] = meta
                         self.lastChunkStartedAt = Date()
                         task.resume()
-                        self.pendingChunkOffsets[itemID]?.removeAll { $0 == entry.offset }
-                    } catch {
-                        sliceError = error
+                        self.pendingChunkOffsets[itemID]?.removeAll { $0 == offset }
+                    }
+                    if capped || sliceError != nil { continue }
+                    let remaining = (self.pendingChunkOffsets[itemID] ?? [])
+                        .filter { !claimed.contains($0) && !queue.contains($0) }
+                    queue.append(contentsOf: remaining)
+                    for slice in self.nextSliceBatch(
+                        itemID: itemID, generation: generation, window: window,
+                        active: active, queue: &queue, claimed: &claimed) {
+                        active += 1
+                        let localURL = slice.localURL
+                        let nextOffset = slice.offset
+                        let nextLength = slice.length
+                        group.addTask {
+                            do {
+                                let url = try Self.sliceChunk(
+                                    of: localURL, itemID: itemID,
+                                    offset: nextOffset, length: nextLength)
+                                return (nextOffset, nextLength, .success(url))
+                            } catch {
+                                return (nextOffset, nextLength, .failure(error))
+                            }
+                        }
                     }
                 }
-                if let sliceError {
-                    self.slicingInFlight.remove(itemID)
-                    if self.scheduleGeneration[itemID] ?? 0 == generation {
-                        self.fail(itemID, message: APIClient.friendly(sliceError),
-                                  retryable: true)
-                    }
-                    self.replayDeferredSchedule(itemID: itemID)
-                    return
+            }
+
+            if let sliceError {
+                self.slicingInFlight.remove(itemID)
+                if self.scheduleGeneration[itemID] ?? 0 == generation {
+                    self.fail(itemID, message: APIClient.friendly(sliceError),
+                              retryable: true)
                 }
-                if capped { break }
-                // Pick up anything appended while slicing (defensive;
-                // pending only shrinks today, but stay correct if a
-                // future path adds offsets mid-upload).
-                let remaining = (self.pendingChunkOffsets[itemID] ?? [])
-                    .filter { !claimed.contains($0) && !queue.contains($0) }
-                queue.append(contentsOf: remaining)
+                self.replayDeferredSchedule(itemID: itemID)
+                return
             }
             self.slicingInFlight.remove(itemID)
             if self.replayDeferredSchedule(itemID: itemID) { return }
-            // Everything sliced and already acknowledged (e.g. resume
-            // found all ranges on the server): finish now.
             if self.scheduleGeneration[itemID] ?? 0 == generation,
                (self.pendingChunkOffsets[itemID]?.isEmpty ?? true),
                !self.inflight.values.contains(where: { $0.itemID == itemID }),
@@ -929,6 +1030,29 @@ final class UploadEngine: NSObject, ObservableObject {
                 await self.finishChunked(itemID: itemID, base: base, token: token)
             }
         }
+    }
+
+    /// Next chunk files to slice, capped by the in-flight window.
+    /// Lives on the MainActor so the task-group closure does not need
+    /// a nested function (those are nonisolated and cannot read the queue).
+    private func nextSliceBatch(itemID: UUID, generation: Int, window: Int,
+                                active: Int, queue: inout [Int64],
+                                claimed: inout Set<Int64>)
+        -> [(offset: Int64, length: Int64, localURL: URL)] {
+        guard scheduleGeneration[itemID] ?? 0 == generation,
+              let item = items.first(where: { $0.id == itemID }),
+              item.state == .uploading,
+              activeItemIDs.contains(itemID),
+              let localURL = item.localURL else { return [] }
+        var batch: [(offset: Int64, length: Int64, localURL: URL)] = []
+        var slots = active
+        while slots < window, !queue.isEmpty {
+            let offset = queue.removeFirst()
+            claimed.insert(offset)
+            batch.append((offset, item.chunkLength(at: offset), localURL))
+            slots += 1
+        }
+        return batch
     }
 
     /// Replay a schedule request that arrived mid-slicing. Returns
@@ -1000,7 +1124,23 @@ final class UploadEngine: NSObject, ObservableObject {
         lastProgressAt[itemID] = Date()
         persist()
         refreshWaitReasons()
-        Task { await verifyStored(itemID) }
+        Task { await self.ensureHashThenVerify(itemID) }
+    }
+
+    /// Large files may finish the wire transfer before SHA-256 does.
+    /// Verification needs the fingerprint, so wait for it here rather
+    /// than hashing before the first byte.
+    private func ensureHashThenVerify(_ itemID: UUID) async {
+        if items.first(where: { $0.id == itemID })?.contentHash == nil,
+           let url = items.first(where: { $0.id == itemID })?.localURL {
+            if let hash = try? await Task.detached(priority: .userInitiated, operation: {
+                try FileHasher.sha256(of: url)
+            }).value {
+                updateItem(itemID) { $0.contentHash = hash }
+                persist()
+            }
+        }
+        await verifyStored(itemID)
     }
 
     private func verifyStored(_ itemID: UUID) async {
@@ -1151,9 +1291,8 @@ final class UploadEngine: NSObject, ObservableObject {
     }
 
     /// Stream-copy one chunk of the source file into a temp file the
-    /// background session can upload. 4 MiB buffer: flat memory, a
-    /// quarter of the syscalls. Nonisolated + static so slicing runs
-    /// off the main actor in parallel batches.
+    /// background session can upload. 8 MiB buffer: flat memory, fewer
+    /// syscalls. Nonisolated + static so slicing runs off the main actor.
     private nonisolated static func sliceChunk(of source: URL, itemID: UUID,
                                                offset: Int64,
                                                length: Int64) throws -> URL {
@@ -1171,7 +1310,7 @@ final class UploadEngine: NSObject, ObservableObject {
         try reader.seek(toOffset: UInt64(offset))
         var remaining = length
         while remaining > 0 {
-            let step = Int(min(Int64(4 * 1024 * 1024), remaining))
+            let step = Int(min(Int64(8 * 1024 * 1024), remaining))
             guard let data = try reader.read(upToCount: step), !data.isEmpty else { break }
             try writer.write(contentsOf: data)
             remaining -= Int64(data.count)
@@ -1321,18 +1460,37 @@ final class UploadEngine: NSObject, ObservableObject {
                 ? "\(ByteFormat.string(Int64(totalSpeed)))/ث" : "")
     }
 
+    /// Keep the lock-screen Live Activity only while the queue still
+    /// has queued/uploading work. Idle, cancelled, or relaunched-empty
+    /// must dismiss every orphan — including activities this process
+    /// never stored in `liveActivity`.
+    func reconcileLiveActivity() {
+        #if !APP_EXTENSION
+        if hasActiveWork {
+            startLiveActivityIfNeeded()
+            updateLiveActivity(force: true)
+        } else {
+            endLiveActivity()
+            updateWidgetSnapshot(force: true)
+        }
+        #endif
+    }
+
     // Live Activities are app-only: Activity.request/update/end are not
     // available to app extensions (APPLICATION_EXTENSION_API_ONLY), and the
     // Share Extension must not try to start one anyway. The widget snapshot
     // below still updates from the extension.
     private func startLiveActivityIfNeeded() {
         #if !APP_EXTENSION
-        guard liveActivity == nil,
+        guard hasActiveWork,
               ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         // Adopt an activity left by a previous process instead of
         // stacking a second one and orphaning the stale first.
-        if let existing = Activity<UploadActivityAttributes>.activities.first {
+        if liveActivity == nil,
+           let existing = Activity<UploadActivityAttributes>.activities.first {
             liveActivity = existing
+        }
+        if liveActivity != nil {
             updateLiveActivity(force: true)
             return
         }
@@ -1340,7 +1498,9 @@ final class UploadEngine: NSObject, ObservableObject {
         // activity (push-started activities need a paid APNs setup).
         guard UIApplication.shared.applicationState == .active else { return }
         let attributes = UploadActivityAttributes()
-        let content = ActivityContent(state: activityState(), staleDate: nil)
+        let content = ActivityContent(
+            state: activityState(),
+            staleDate: Date().addingTimeInterval(15 * 60))
         liveActivity = try? Activity.request(attributes: attributes, content: content,
                                              pushType: nil)
         #endif
@@ -1348,21 +1508,43 @@ final class UploadEngine: NSObject, ObservableObject {
 
     private func updateLiveActivity(force: Bool = false) {
         #if !APP_EXTENSION
+        if liveActivity == nil {
+            liveActivity = Activity<UploadActivityAttributes>.activities.first
+        }
         guard let activity = liveActivity else { return }
         guard force || Date().timeIntervalSince(lastActivityUpdate) > 1 else { return }
         lastActivityUpdate = Date()
-        let content = ActivityContent(state: activityState(), staleDate: nil)
+        let content = ActivityContent(
+            state: activityState(),
+            staleDate: Date().addingTimeInterval(15 * 60))
         Task { await activity.update(content) }
         #endif
     }
 
     private func endLiveActivity() {
         #if !APP_EXTENSION
-        guard let activity = liveActivity else { return }
+        // End EVERY upload activity, not just the in-memory handle.
+        // After a kill/relaunch the handle is nil while the lock
+        // screen banner (80%, 48/61, …) is still on screen.
+        let activities = Activity<UploadActivityAttributes>.activities
         liveActivity = nil
-        let content = ActivityContent(state: activityState(), staleDate: nil)
-        Task {
-            await activity.end(content, dismissalPolicy: .after(Date().addingTimeInterval(4)))
+        guard !activities.isEmpty else { return }
+        let content = ActivityContent(state: activityState(), staleDate: Date())
+        Task { @MainActor in
+            // A new upload can start while end() is in flight. Ending
+            // then would dismiss the banner of a live transfer.
+            guard !self.hasActiveWork else {
+                self.reconcileLiveActivity()
+                return
+            }
+            for activity in activities {
+                await activity.end(content, dismissalPolicy: .immediate)
+            }
+            // Anything that appeared after the snapshot above.
+            for activity in Activity<UploadActivityAttributes>.activities
+            where !self.hasActiveWork {
+                await activity.end(content, dismissalPolicy: .immediate)
+            }
         }
         #endif
     }
@@ -1375,9 +1557,16 @@ final class UploadEngine: NSObject, ObservableObject {
         let status = current != nil ? "دا يرفع"
             : items.contains { $0.state == .queued } ? "بالانتظار"
             : failedCount > 0 ? "بيه فاشل" : "جاهز"
-        WidgetSnapshot.write(progress: totalProgress, done: doneCount,
-                             total: items.count, currentName: current?.name ?? "",
-                             lastDoneName: lastDone, statusText: status)
+        // Idle widget must not keep the last 80% / 48/61 snapshot.
+        if !hasActiveWork {
+            WidgetSnapshot.write(progress: 0, done: 0, total: 0,
+                                 currentName: "", lastDoneName: lastDone,
+                                 statusText: status)
+        } else {
+            WidgetSnapshot.write(progress: totalProgress, done: doneCount,
+                                 total: items.count, currentName: current?.name ?? "",
+                                 lastDoneName: lastDone, statusText: status)
+        }
         WidgetCenter.shared.reloadAllTimelines()
     }
 }
@@ -1507,6 +1696,20 @@ extension UploadEngine: URLSessionTaskDelegate, URLSessionDataDelegate {
             let message: String
             let retryable: Bool
             if let statusCode, error == nil {
+                // 16 MiB pieces are accepted by current Kali; an older
+                // server answers 413. Fall back to the advertised 8 MiB
+                // and resume from the ranges already stored.
+                if statusCode == 413, meta.kind == .chunk,
+                   item.chunkSize > SharedConstants.defaultChunkSize {
+                    self.cancelTasks(for: meta.itemID)
+                    self.updateItem(meta.itemID) {
+                        $0.chunkSize = SharedConstants.defaultChunkSize
+                        $0.completedOffsets = []
+                    }
+                    self.persist()
+                    await self.startUpload(itemID: meta.itemID)
+                    return
+                }
                 let bodyText = body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                 let apiError = APIError.http(statusCode, String(bodyText.prefix(200)))
                 message = apiError.localizedDescription

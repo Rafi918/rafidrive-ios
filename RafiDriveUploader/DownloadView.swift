@@ -621,6 +621,8 @@ struct BrowserSheet: View {
     @State private var probeName: String?
     @State private var probeSize: Int64?
     @State private var probeRanges = false
+    @State private var probeETag: String?
+    @State private var probeHeaders: [URL: [String: String]] = [:]
     @State private var isProbing = false
 
     var body: some View {
@@ -837,18 +839,27 @@ struct BrowserSheet: View {
         probeName = nil
         probeSize = nil
         probeRanges = false
-        isProbing = urls.count == 1
+        probeETag = nil
+        probeHeaders = [:]
+        isProbing = true
         showConfirm = true
-        guard urls.count == 1 else { return }
         let id = item.id
         Task {
-            let headers = await model.headers(for: first)
-            let info = await Self.probe(first, headers: headers)
+            var headersByURL: [URL: [String: String]] = [:]
+            for url in urls {
+                headersByURL[url] = await model.headers(for: url)
+            }
+            probeHeaders = headersByURL
+            if urls.count == 1, let headers = headersByURL[first] {
+                let info = await Self.probe(first, headers: headers)
+                guard pending?.id == id else { return }
+                if let name = info.name, !name.isEmpty { probeName = name }
+                probeSize = info.size
+                probeRanges = info.ranges
+                probeETag = info.etag
+            }
             guard pending?.id == id else { return }
             isProbing = false
-            if let name = info.name, !name.isEmpty { probeName = name }
-            probeSize = info.size
-            probeRanges = info.ranges
         }
     }
 
@@ -870,44 +881,90 @@ struct BrowserSheet: View {
         let knownTotal = item.urls.count == 1 ? (probeSize ?? -1) : -1
         let ranges = item.urls.count == 1 && probeRanges
         let name = item.urls.count == 1 ? (probeName ?? item.name) : nil
+        let etag = item.urls.count == 1 ? probeETag : nil
+        // Headers were prefetched while the confirm sheet was up, so
+        // enqueue can create background tasks NOW, in the foreground.
+        // The old per-URL Task often ran after the user left the app,
+        // and iOS then treated those tasks as discretionary.
+        var missing: [URL] = []
         for url in item.urls {
-            Task {
-                let headers = await model.headers(for: url)
+            if let headers = probeHeaders[url] {
                 downloads.enqueue(
                     url: url, suggestedName: name, headers: headers,
-                    knownTotal: knownTotal, acceptsRanges: ranges)
+                    knownTotal: knownTotal, acceptsRanges: ranges, etag: etag)
                 startedCount += 1
+            } else {
+                missing.append(url)
+            }
+        }
+        if !missing.isEmpty {
+            Task {
+                for url in missing {
+                    let headers = await model.headers(for: url)
+                    downloads.enqueue(
+                        url: url, suggestedName: name, headers: headers,
+                        knownTotal: knownTotal, acceptsRanges: ranges, etag: etag)
+                    startedCount += 1
+                }
             }
         }
     }
 
-    /// HEAD only — asks the server for name/size, downloads nothing.
-    /// Any failure just means the dialog shows the name alone.
+    /// HEAD first; if the host hides Range support, a 1-byte GET
+    /// proves it. Any failure just means the dialog shows the name.
     private static func probe(_ url: URL, headers: [String: String])
-        async -> (name: String?, size: Int64?, ranges: Bool) {
+        async -> (name: String?, size: Int64?, ranges: Bool, etag: String?) {
         var request = URLRequest(url: url, timeoutInterval: 8)
         request.httpMethod = "HEAD"
         for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
-        guard let (_, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200..<400).contains(http.statusCode) else { return (nil, nil, false) }
         var name: String?
-        if let disposition = http.value(forHTTPHeaderField: "Content-Disposition") {
-            let marker = disposition.contains("filename*=") ? "filename*=" : "filename="
-            if let range = disposition.range(of: marker) {
-                var raw = String(disposition[range.upperBound...])
-                    .split(separator: ";").first.map(String.init) ?? ""
-                if let tick = raw.range(of: "''") { raw = String(raw[tick.upperBound...]) }
-                name = raw.trimmingCharacters(
-                    in: CharacterSet(charactersIn: "\"' ")).removingPercentEncoding
+        var size: Int64?
+        var ranges = false
+        var etag: String?
+        if let (_, response) = try? await URLSession.shared.data(for: request),
+           let http = response as? HTTPURLResponse,
+           (200..<400).contains(http.statusCode) {
+            if let disposition = http.value(forHTTPHeaderField: "Content-Disposition") {
+                let marker = disposition.contains("filename*=") ? "filename*=" : "filename="
+                if let range = disposition.range(of: marker) {
+                    var raw = String(disposition[range.upperBound...])
+                        .split(separator: ";").first.map(String.init) ?? ""
+                    if let tick = raw.range(of: "''") { raw = String(raw[tick.upperBound...]) }
+                    name = raw.trimmingCharacters(
+                        in: CharacterSet(charactersIn: "\"' ")).removingPercentEncoding
+                }
+            }
+            let length = http.value(forHTTPHeaderField: "Content-Length")
+                .flatMap(Int64.init)
+            size = length ?? (http.expectedContentLength > 0
+                              ? http.expectedContentLength : nil)
+            ranges = (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "")
+                .lowercased().contains("bytes")
+            etag = TransferSupport.strongETag(http.value(forHTTPHeaderField: "ETag"))
+        }
+        if !ranges || (size ?? 0) <= 0 {
+            var ranged = URLRequest(url: url, timeoutInterval: 8)
+            ranged.httpMethod = "GET"
+            ranged.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            ranged.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            for (key, value) in headers {
+                ranged.setValue(value, forHTTPHeaderField: key)
+            }
+            if let (_, response) = try? await URLSession.shared.data(for: ranged),
+               let http = response as? HTTPURLResponse, http.statusCode == 206 {
+                ranges = true
+                if let parsed = TransferSupport.parseContentRange(
+                    http.value(forHTTPHeaderField: "Content-Range")),
+                   let total = parsed.total, total > 0 {
+                    size = total
+                }
+                if etag == nil {
+                    etag = TransferSupport.strongETag(
+                        http.value(forHTTPHeaderField: "ETag"))
+                }
             }
         }
-        let length = http.value(forHTTPHeaderField: "Content-Length")
-            .flatMap(Int64.init)
-        let ranges = (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "")
-            .lowercased().contains("bytes")
-        return (name, length ?? (http.expectedContentLength > 0
-                                 ? http.expectedContentLength : nil), ranges)
+        return (name, size, ranges, etag)
     }
 }
 

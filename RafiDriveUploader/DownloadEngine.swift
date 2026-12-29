@@ -82,6 +82,9 @@ struct DownloadItem: Codable, Identifiable, Equatable {
     var errorMessage: String?
     var sha256: String?
     var createdAt = Date()
+    /// Strong ETag from the probe / first response. Segment requests
+    /// send If-Range so a replaced file cannot assemble mixed bytes.
+    var etag: String? = nil
 
     var isSegmented: Bool { !segments.isEmpty }
     var progress: Double {
@@ -110,8 +113,13 @@ final class DownloadEngine: NSObject, ObservableObject {
     private var session: URLSession!
     /// taskIdentifier -> (item, segment index or -1 for single-stream)
     private var inflight: [Int: (itemID: UUID, segment: Int)] = [:]
+    /// Latest bytes written per live task. Progress publish walks
+    /// every in-flight item so one download cannot starve another.
+    private var inflightWritten: [Int: Int64] = [:]
     private var speedSamples: [UUID: (bytes: Int64, date: Date)] = [:]
     private var lastProgressPublish = Date.distantPast
+    private var assembling: Set<UUID> = []
+    private var assembleAssertion: UIBackgroundTaskIdentifier = .invalid
     private var probing: Set<UUID> = []
     /// Delegate events whose MainActor handling has not finished;
     /// urlSessionDidFinishEvents must not call the system completion
@@ -167,10 +175,10 @@ final class DownloadEngine: NSObject, ObservableObject {
         // waitsForConnectivity is ignored on background sessions
         // (the daemon always waits); multipath .handover needs an
         // entitlement we do not have. Both removed 2026-12-27.
-        // 6 parallel segment connections per host (browser-class).
-        // HTTP/2 hosts multiplex them; HTTP/1.1 hosts get real
-        // parallel connections, which is the point vs throttling.
-        config.httpMaximumConnectionsPerHost = 6
+        // 8 parallel segment connections per host. HTTP/2 hosts
+        // multiplex them; HTTP/1.1 LAN hosts get real sockets.
+        config.httpMaximumConnectionsPerHost = TransferSupport.connectionsPerHost
+        config.networkServiceType = .responsiveData
         config.timeoutIntervalForRequest = 120
         config.timeoutIntervalForResource = 7 * 24 * 3600
         session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
@@ -189,6 +197,7 @@ final class DownloadEngine: NSObject, ObservableObject {
         liveActivity = Activity<DownloadActivityAttributes>.activities.first
         reattach()
         drainSharedURLs()
+        reconcileLiveActivity()
     }
 
     // MARK: - Public API
@@ -197,12 +206,14 @@ final class DownloadEngine: NSObject, ObservableObject {
     func enqueue(url: URL, suggestedName: String? = nil,
                  headers: [String: String] = [:],
                  knownTotal: Int64 = -1,
-                 acceptsRanges: Bool = false) -> UUID {
+                 acceptsRanges: Bool = false,
+                 etag: String? = nil) -> UUID {
         guard url.scheme == "http" || url.scheme == "https" else { return UUID() }
         let name = suggestedName.flatMap { $0.isEmpty ? nil : $0 }
             ?? Self.fileName(from: url)
         var item = DownloadItem(urlString: url.absoluteString, name: name)
         item.headers = headers
+        item.etag = TransferSupport.strongETag(etag)
         if knownTotal > 0 { item.totalBytes = knownTotal }
         items.insert(item, at: 0)
         persist()
@@ -211,12 +222,13 @@ final class DownloadEngine: NSObject, ObservableObject {
         // known size+Range (browser confirmation already probed)
         // goes straight to segments; anything else starts
         // single-stream immediately and may upgrade in parallel.
-        if acceptsRanges, knownTotal >= 16 * 1024 * 1024 {
+        if acceptsRanges, knownTotal >= TransferSupport.downloadSegmentThreshold {
             update(item.id) { $0.state = .downloading }
             makeSegments(item.id, total: knownTotal)
             persist()
             startLiveActivityIfNeeded()
             startMissingSegments(item.id)
+            if item.etag == nil { captureETag(item.id) }
         } else {
             start(item.id)
         }
@@ -237,28 +249,39 @@ final class DownloadEngine: NSObject, ObservableObject {
         update(id) { $0.state = .paused; $0.errorMessage = nil }
         speeds[id] = nil
         speedSamples[id] = nil
-        let ids = inflight.filter { $0.value.itemID == id }.map { $0.key }
+        let snapshot = inflight.filter { $0.value.itemID == id }
+        let ids = Array(snapshot.keys)
         session.getAllTasks { [weak self] tasks in
             for task in tasks where ids.contains(task.taskIdentifier) {
-                if let download = task as? URLSessionDownloadTask,
-                   self?.inflight[task.taskIdentifier]?.segment == -1 {
-                    // Single-stream: keep resumeData for a true resume.
+                if let download = task as? URLSessionDownloadTask {
+                    // Keep resumeData for single-stream AND segments so
+                    // a pause restarts from the same byte, not zero.
+                    let segment = snapshot[task.taskIdentifier]?.segment ?? -1
                     download.cancel(byProducingResumeData: { data in
                         Task { @MainActor in
-                            self?.update(id) { $0.resumeData = data }
+                            if segment >= 0 {
+                                self?.update(id) {
+                                    if $0.segments.indices.contains(segment) {
+                                        $0.segments[segment].resumeData = data
+                                    }
+                                }
+                            } else {
+                                self?.update(id) { $0.resumeData = data }
+                            }
                             self?.persist()
                         }
                     })
                 } else {
-                    // Segment: finished segments stay on disk; this
-                    // one restarts on resume (bounded re-fetch).
                     task.cancel()
                 }
             }
         }
-        for taskID in ids { inflight[taskID] = nil }
+        for taskID in ids {
+            inflight[taskID] = nil
+            inflightWritten[taskID] = nil
+        }
         persist()
-        refreshLiveActivity(force: true)
+        reconcileLiveActivity()
     }
 
     func resume(_ id: UUID) {
@@ -272,7 +295,10 @@ final class DownloadEngine: NSObject, ObservableObject {
         session.getAllTasks { tasks in
             for task in tasks where ids.contains(task.taskIdentifier) { task.cancel() }
         }
-        for taskID in ids { inflight[taskID] = nil }
+        for taskID in ids {
+            inflight[taskID] = nil
+            inflightWritten[taskID] = nil
+        }
         if let item = items.first(where: { $0.id == id }), let url = item.localURL {
             try? FileManager.default.removeItem(at: url)
         }
@@ -280,6 +306,7 @@ final class DownloadEngine: NSObject, ObservableObject {
         items.removeAll { $0.id == id }
         speeds[id] = nil
         persist()
+        reconcileLiveActivity()
     }
 
     // MARK: - Favorites + shared URLs
@@ -332,6 +359,7 @@ final class DownloadEngine: NSObject, ObservableObject {
     func clearDone() {
         items.removeAll { $0.state == .done }
         persist()
+        reconcileLiveActivity()
     }
 
     func eta(for item: DownloadItem) -> TimeInterval? {
@@ -370,6 +398,22 @@ final class DownloadEngine: NSObject, ObservableObject {
         if item.resumeData == nil { probeUpgrade(id) }
     }
 
+    private func captureETag(_ id: UUID) {
+        guard let item = items.first(where: { $0.id == id }),
+              item.etag == nil, !probing.contains(id) else { return }
+        probing.insert(id)
+        Task { [weak self] in
+            let probe = await Self.probe(item: item)
+            guard let self else { return }
+            self.probing.remove(id)
+            guard let etag = probe?.etag,
+                  self.items.first(where: { $0.id == id })?.state == .downloading
+            else { return }
+            self.update(id) { $0.etag = etag }
+            self.persist()
+        }
+    }
+
     private func probeUpgrade(_ id: UUID) {
         guard let item = items.first(where: { $0.id == id }),
               !probing.contains(id) else { return }
@@ -389,8 +433,12 @@ final class DownloadEngine: NSObject, ObservableObject {
                 }
             }
             self.persist()
-            guard probe.acceptsRanges, probe.total >= 16 * 1024 * 1024,
-                  current.bytesReceived < 8 * 1024 * 1024,
+            if let etag = probe.etag {
+                self.update(id) { $0.etag = etag }
+            }
+            guard probe.acceptsRanges,
+                  probe.total >= TransferSupport.downloadSegmentThreshold,
+                  current.bytesReceived < 4 * 1024 * 1024,
                   UIApplication.shared.applicationState == .active
             else { return }   // single stream continues, background-safe
             // Switch to segments: cancel the single task (its
@@ -412,45 +460,74 @@ final class DownloadEngine: NSObject, ObservableObject {
         }
     }
 
-    private struct Probe { var total: Int64; var acceptsRanges: Bool; var name: String? }
+    private struct Probe {
+        var total: Int64
+        var acceptsRanges: Bool
+        var name: String?
+        var etag: String?
+    }
 
     private nonisolated static func probe(item: DownloadItem) async -> Probe? {
         guard let url = URL(string: item.urlString) else { return nil }
-        var request = URLRequest(url: url, timeoutInterval: 12)
-        request.httpMethod = "HEAD"
-        for (key, value) in item.headers { request.setValue(value, forHTTPHeaderField: key) }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 12
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
-        guard let (_, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200..<400).contains(http.statusCode) else { return nil }
-        let ranges = (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "")
-            .lowercased().contains("bytes")
-        return Probe(total: http.expectedContentLength,
-                     acceptsRanges: ranges,
-                     name: http.suggestedFilename)
+
+        var head = URLRequest(url: url, timeoutInterval: 12)
+        head.httpMethod = "HEAD"
+        for (key, value) in item.headers { head.setValue(value, forHTTPHeaderField: key) }
+        var total: Int64 = -1
+        var ranges = false
+        var name: String?
+        var etag: String?
+        if let (_, response) = try? await session.data(for: head),
+           let http = response as? HTTPURLResponse,
+           (200..<400).contains(http.statusCode) {
+            total = http.expectedContentLength
+            ranges = (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "")
+                .lowercased().contains("bytes")
+            name = http.suggestedFilename
+            etag = TransferSupport.strongETag(http.value(forHTTPHeaderField: "ETag"))
+        }
+        // Some hosts omit Accept-Ranges on HEAD but still honour Range.
+        // A 1-byte GET is the proof; never download the body.
+        if !ranges || total <= 0 {
+            var ranged = URLRequest(url: url, timeoutInterval: 12)
+            ranged.httpMethod = "GET"
+            ranged.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            ranged.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            for (key, value) in item.headers {
+                ranged.setValue(value, forHTTPHeaderField: key)
+            }
+            if let (_, response) = try? await session.data(for: ranged),
+               let http = response as? HTTPURLResponse {
+                if http.statusCode == 206 {
+                    ranges = true
+                    if let parsed = TransferSupport.parseContentRange(
+                        http.value(forHTTPHeaderField: "Content-Range")),
+                       let rangedTotal = parsed.total, rangedTotal > 0 {
+                        total = rangedTotal
+                    }
+                }
+                if name == nil { name = http.suggestedFilename }
+                if etag == nil {
+                    etag = TransferSupport.strongETag(
+                        http.value(forHTTPHeaderField: "ETag"))
+                }
+            }
+        }
+        guard total > 0 || ranges || name != nil else { return nil }
+        return Probe(total: total, acceptsRanges: ranges, name: name, etag: etag)
     }
 
     private func makeSegments(_ id: UUID, total: Int64) {
-        // 64 MiB segments, ALL tasks created upfront in the
-        // foreground (httpMaximumConnectionsPerHost=6 queues the
-        // rest inside the daemon, non-discretionary). Before, a
-        // 4.2 GiB file was 6x ~700 MiB segments: one transient
-        // error stalled a huge chunk, and the island got no
-        // background wake to update from for ages. 64 MiB segment
-        // finishes wake us regularly, so the Dynamic Island and
-        // notifications stay live in the background too.
-        let target: Int64 = 64 * 1024 * 1024
-        let count = max(2, Int((total + target - 1) / target))
-        let size = (total + Int64(count) - 1) / Int64(count)
-        var segments: [DownloadSegment] = []
-        var start: Int64 = 0
-        while start < total {
-            let end = min(total - 1, start + size - 1)
-            segments.append(DownloadSegment(start: start, end: end))
-            start = end + 1
+        // 32 MiB segments, ALL tasks created upfront in the
+        // foreground (connection cap queues the rest inside the
+        // daemon, non-discretionary). 32 MiB keeps a retry cheap
+        // and wakes the island regularly in the background.
+        let segments = TransferSupport.segmentPlan(total: total).map {
+            DownloadSegment(start: $0.start, end: $0.end)
         }
         update(id) { $0.segments = segments; $0.bytesReceived = 0 }
     }
@@ -460,6 +537,9 @@ final class DownloadEngine: NSObject, ObservableObject {
         var request = URLRequest(url: url)
         for (key, value) in item.headers { request.setValue(value, forHTTPHeaderField: key) }
         if let range { request.setValue(range, forHTTPHeaderField: "Range") }
+        if let etag = item.etag, !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-Range")
+        }
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         return request
     }
@@ -520,26 +600,70 @@ final class DownloadEngine: NSObject, ObservableObject {
 
     private func assemble(_ id: UUID) {
         guard let item = items.first(where: { $0.id == id }) else { return }
-        // Multi-GB concatenation in a background relaunch needs an
-        // assertion or iOS suspends us mid-copy.
-        var assertion = UIBackgroundTaskIdentifier.invalid
-        assertion = UIApplication.shared.beginBackgroundTask(
-            withName: "rafidrive-assemble") {
-            UIApplication.shared.endBackgroundTask(assertion)
-        }
-        defer { UIApplication.shared.endBackgroundTask(assertion) }
+        guard !item.segments.isEmpty, item.segments.allSatisfy({ $0.done }) else { return }
+        guard assembling.insert(id).inserted else { return }
+        beginAssembleAssertion()
         let destination = uniqueFileURL(name: item.name)
         let parts = partsDirectory(for: id)
-        // Streaming concatenation; runs in the background-relaunch
-        // window, so keep it plain file IO, no parsing.
+        let segments = item.segments
+        let expected = item.totalBytes
+        // Multi-GB concatenation must not sit on the main actor, and
+        // a background relaunch needs an assertion or iOS suspends
+        // us mid-copy.
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = Self.concatenate(segments: segments, parts: parts,
+                                          destination: destination,
+                                          expected: expected)
+            await MainActor.run {
+                guard let self else { return }
+                self.assembling.remove(id)
+                self.endAssembleAssertion()
+                switch result {
+                case .success(let size):
+                    try? FileManager.default.removeItem(at: parts)
+                    self.finish(id, fileName: destination.lastPathComponent, size: size)
+                case .failure:
+                    try? FileManager.default.removeItem(at: destination)
+                    self.update(id) { $0.segments = $0.segments.map {
+                        var s = $0; s.done = false; s.received = 0; return s } }
+                    self.fail(id, message: "تعذّر تجميع الملف", retryable: true)
+                }
+            }
+        }
+    }
+
+    private func beginAssembleAssertion() {
+        guard assembleAssertion == .invalid else { return }
+        assembleAssertion = UIApplication.shared.beginBackgroundTask(
+            withName: "rafidrive-assemble") { [weak self] in
+            Task { @MainActor in self?.endAssembleAssertion() }
+        }
+    }
+
+    private func endAssembleAssertion() {
+        guard assembleAssertion != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(assembleAssertion)
+        assembleAssertion = .invalid
+    }
+
+    private enum AssembleError: Error { case sizeMismatch, io }
+
+    nonisolated private static func concatenate(
+        segments: [DownloadSegment], parts: URL, destination: URL, expected: Int64
+    ) -> Result<Int64, Error> {
         FileManager.default.createFile(atPath: destination.path, contents: nil)
         do {
             let writer = try FileHandle(forWritingTo: destination)
             defer { try? writer.close() }
-            for index in item.segments.indices {
+            try writer.truncate(atOffset: 0)
+            for (index, segment) in segments.enumerated() {
                 let part = parts.appendingPathComponent("\(index).part")
+                let partSize = fileLength(part)
+                guard partSize == segment.length else {
+                    throw AssembleError.sizeMismatch
+                }
                 let reader = try FileHandle(forReadingFrom: part)
-                while let chunk = try reader.read(upToCount: 4 * 1024 * 1024),
+                while let chunk = try reader.read(upToCount: 8 * 1024 * 1024),
                       !chunk.isEmpty {
                     try writer.write(contentsOf: chunk)
                 }
@@ -547,21 +671,18 @@ final class DownloadEngine: NSObject, ObservableObject {
             }
         } catch {
             try? FileManager.default.removeItem(at: destination)
-            fail(id, message: "تعذّر تجميع الملف", retryable: true)
-            return
+            return .failure(error)
         }
-        let size = (try? FileManager.default.attributesOfItem(
-            atPath: destination.path)[.size] as? Int64) ?? nil
-        if item.totalBytes > 0, let size, size != item.totalBytes {
+        let size = fileLength(destination)
+        if expected > 0, size != expected {
             try? FileManager.default.removeItem(at: destination)
-            update(id) { $0.segments = $0.segments.map {
-                var s = $0; s.done = false; s.received = 0; return s } }
-            fail(id, message: "حجم الملف غير مكتمل، إعادة محاولة", retryable: true)
-            return
+            return .failure(AssembleError.sizeMismatch)
         }
-        try? FileManager.default.removeItem(at: parts)
-        finish(id, fileName: destination.lastPathComponent,
-               size: size ?? item.totalBytes)
+        return .success(size)
+    }
+
+    nonisolated static func fileLength(_ url: URL) -> Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? -1
     }
 
     private func finish(_ id: UUID, fileName: String, size: Int64) {
@@ -641,7 +762,10 @@ final class DownloadEngine: NSObject, ObservableObject {
         session.getAllTasks { tasks in
             for task in tasks where ids.contains(task.taskIdentifier) { task.cancel() }
         }
-        for taskID in ids { inflight[taskID] = nil }
+        for taskID in ids {
+            inflight[taskID] = nil
+            inflightWritten[taskID] = nil
+        }
         update(id) { $0.state = .failed; $0.errorMessage = message }
         speeds[id] = nil
         persist()
@@ -737,11 +861,46 @@ final class DownloadEngine: NSObject, ObservableObject {
             waitingForNetwork: current?.errorMessage == "ينتظر رجوع النت…")
     }
 
+    /// Dismiss every download Live Activity when nothing is queued
+    /// or in flight. Adopt leftovers only while a transfer is live.
+    func reconcileLiveActivity() {
+        if activeCount > 0 {
+            startLiveActivityIfNeeded()
+            refreshLiveActivity(force: true)
+        } else {
+            endDownloadActivities()
+        }
+    }
+
+    private func endDownloadActivities() {
+        let activities = Activity<DownloadActivityAttributes>.activities
+        liveActivity = nil
+        lastActivityPercent = -1
+        guard !activities.isEmpty else { return }
+        let content = ActivityContent(state: activityState(), staleDate: Date())
+        Task { @MainActor in
+            guard self.activeCount == 0 else {
+                self.reconcileLiveActivity()
+                return
+            }
+            for activity in activities {
+                await activity.end(content, dismissalPolicy: .immediate)
+            }
+            for activity in Activity<DownloadActivityAttributes>.activities
+            where self.activeCount == 0 {
+                await activity.end(content, dismissalPolicy: .immediate)
+            }
+        }
+    }
+
     private func startLiveActivityIfNeeded() {
-        guard liveActivity == nil,
+        guard activeCount > 0,
               ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        if let existing = Activity<DownloadActivityAttributes>.activities.first {
+        if liveActivity == nil,
+           let existing = Activity<DownloadActivityAttributes>.activities.first {
             liveActivity = existing
+        }
+        if liveActivity != nil {
             refreshLiveActivity(force: true)
             return
         }
@@ -760,19 +919,12 @@ final class DownloadEngine: NSObject, ObservableObject {
         if liveActivity == nil {
             liveActivity = Activity<DownloadActivityAttributes>.activities.first
         }
-        guard let activity = liveActivity else {
-            if activeCount > 0 { startLiveActivityIfNeeded() }
+        if activeCount == 0 {
+            endDownloadActivities()
             return
         }
-        if activeCount == 0 {
-            liveActivity = nil
-            lastActivityPercent = -1
-            let content = ActivityContent(state: activityState(), staleDate: nil)
-            Task {
-                await activity.end(
-                    content,
-                    dismissalPolicy: .after(Date().addingTimeInterval(4)))
-            }
+        guard let activity = liveActivity else {
+            startLiveActivityIfNeeded()
             return
         }
         let state = activityState()
@@ -896,6 +1048,7 @@ final class DownloadEngine: NSObject, ObservableObject {
                     self.start(item.id)
                 }
                 self.persist()
+                self.reconcileLiveActivity()
             }
         }
     }
@@ -950,26 +1103,45 @@ extension DownloadEngine: URLSessionDownloadDelegate {
                                 totalBytesWritten: Int64,
                                 totalBytesExpectedToWrite: Int64) {
         guard let parsed = Self.parse(downloadTask.taskDescription) else { return }
+        let written = totalBytesWritten
+        let expected = totalBytesExpectedToWrite
         Task { @MainActor in
+            self.inflightWritten[downloadTask.taskIdentifier] = written
+            if parsed.segment < 0, expected > 0 {
+                self.update(parsed.itemID) { $0.totalBytes = expected }
+            }
             let now = Date()
             guard now.timeIntervalSince(self.lastProgressPublish) > 0.25 else { return }
             self.lastProgressPublish = now
-            self.update(parsed.itemID) { item in
-                if parsed.segment >= 0, item.segments.indices.contains(parsed.segment) {
-                    item.segments[parsed.segment].received =
-                        min(totalBytesWritten, item.segments[parsed.segment].length)
+            self.publishDownloadProgress()
+            self.refreshLiveActivity()
+        }
+    }
+
+    /// Recompute every downloading item from live task bytes so a
+    /// global 4 Hz throttle cannot freeze the other rows.
+    private func publishDownloadProgress() {
+        var writtenByItem: [UUID: [Int: Int64]] = [:]
+        for (taskID, written) in inflightWritten {
+            guard let meta = inflight[taskID] else { continue }
+            writtenByItem[meta.itemID, default: [:]][meta.segment] = written
+        }
+        for (itemID, segments) in writtenByItem {
+            update(itemID) { item in
+                if item.isSegmented {
+                    for (index, written) in segments
+                    where item.segments.indices.contains(index) {
+                        item.segments[index].received =
+                            min(written, item.segments[index].length)
+                    }
                     item.bytesReceived = item.segments.reduce(0) {
                         $0 + ($1.done ? $1.length : $1.received)
                     }
-                } else {
-                    item.bytesReceived = totalBytesWritten
-                    if totalBytesExpectedToWrite > 0 {
-                        item.totalBytes = totalBytesExpectedToWrite
-                    }
+                } else if let written = segments[-1] {
+                    item.bytesReceived = written
                 }
             }
-            self.sampleSpeed(parsed.itemID)
-            self.refreshLiveActivity()
+            sampleSpeed(itemID)
         }
     }
 
@@ -989,6 +1161,7 @@ extension DownloadEngine: URLSessionDownloadDelegate {
             self.pendingDelegateWork += 1
             defer { self.pendingDelegateWork -= 1 }
             self.inflight[downloadTask.taskIdentifier] = nil
+            self.inflightWritten[downloadTask.taskIdentifier] = nil
             if parsed.segment == -1, self.upgrading.contains(parsed.itemID) {
                 // Single stream superseded by segments mid-flight.
                 try? FileManager.default.removeItem(at: staging)
@@ -1019,6 +1192,7 @@ extension DownloadEngine: URLSessionDownloadDelegate {
                 if status == 200 {
                     let ids = self.inflight.filter { $0.value.itemID == parsed.itemID }
                         .map { $0.key }
+                    for taskID in ids { self.inflightWritten[taskID] = nil }
                     self.session.getAllTasks { tasks in
                         for task in tasks where ids.contains(task.taskIdentifier) {
                             task.cancel()
@@ -1030,6 +1204,31 @@ extension DownloadEngine: URLSessionDownloadDelegate {
                     self.update(parsed.itemID) { $0.segments = [] }
                     self.completeSingle(parsed.itemID, staging: staging,
                                         suggested: suggested)
+                    return
+                }
+                guard status == 206,
+                      parsed.segment < item.segments.count,
+                      TransferSupport.rangeMatches(
+                        header: http?.value(forHTTPHeaderField: "Content-Range"),
+                        start: item.segments[parsed.segment].start,
+                        end: item.segments[parsed.segment].end),
+                      Self.fileLength(staging) == item.segments[parsed.segment].length
+                else {
+                    try? FileManager.default.removeItem(at: staging)
+                    self.fail(parsed.itemID, message: "جزء التنزيل غير مطابق",
+                              retryable: true, segment: parsed.segment)
+                    return
+                }
+                if let etag = item.etag,
+                   let got = TransferSupport.strongETag(
+                    http?.value(forHTTPHeaderField: "ETag")),
+                   got != etag {
+                    try? FileManager.default.removeItem(at: staging)
+                    self.update(parsed.itemID) {
+                        $0.segments = []
+                        $0.etag = nil
+                    }
+                    self.startSingle(parsed.itemID)
                     return
                 }
                 let part = self.partsDirectory(for: parsed.itemID)
@@ -1099,6 +1298,7 @@ extension DownloadEngine: URLSessionDownloadDelegate {
             self.pendingDelegateWork += 1
             defer { self.pendingDelegateWork -= 1 }
             self.inflight[task.taskIdentifier] = nil
+            self.inflightWritten[task.taskIdentifier] = nil
             guard let item = self.items.first(where: { $0.id == parsed.itemID }),
                   item.state == .downloading else { return }
             if nsError.code == NSURLErrorCancelled {

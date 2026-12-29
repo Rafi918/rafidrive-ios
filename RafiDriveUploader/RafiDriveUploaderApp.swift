@@ -64,10 +64,14 @@ struct RafiDriveUploaderApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         engine.resumeQueue()
+                        engine.reconcileLiveActivity()
                         DownloadEngine.shared.drainSharedURLs()
+                        DownloadEngine.shared.reconcileLiveActivity()
                         Task { await engine.refreshConnection() }
                     } else if phase == .background {
+                        engine.reconcileLiveActivity()
                         DownloadEngine.shared.handleEnterBackground()
+                        DownloadEngine.shared.reconcileLiveActivity()
                         AppDelegate.scheduleRefresh()
                         if AutoBackupStore.biometricLock { locked = true }
                     }

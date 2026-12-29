@@ -15,8 +15,9 @@ detailed document; this page is a summary.
 Paste a link, open it in the in-app browser, pick a file from the
 page link list (every type, no exceptions), leave the app — the
 download finishes in the background, screen locked included. Large
-files on Range-capable servers split into up to 6 parallel segments
-on the same background session to beat per-connection throttling;
+files on Range-capable servers split into parallel 32 MiB segments
+(up to 8 connections) on the same background session to beat
+per-connection throttling;
 research and limits in [`docs/DOWNLOAD_SPEED.md`](docs/DOWNLOAD_SPEED.md).
 Pause/resume/cancel, live speed + ETA, completion notification,
 save to vault or share/save to Files. Force-quit stops downloads
