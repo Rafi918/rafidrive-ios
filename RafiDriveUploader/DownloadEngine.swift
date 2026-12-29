@@ -878,8 +878,16 @@ final class DownloadEngine: NSObject, ObservableObject {
         lastActivityPercent = -1
         guard !activities.isEmpty else { return }
         let content = ActivityContent(state: activityState(), staleDate: Date())
-        for activity in activities {
-            Task {
+        Task { @MainActor in
+            guard self.activeCount == 0 else {
+                self.reconcileLiveActivity()
+                return
+            }
+            for activity in activities {
+                await activity.end(content, dismissalPolicy: .immediate)
+            }
+            for activity in Activity<DownloadActivityAttributes>.activities
+            where self.activeCount == 0 {
                 await activity.end(content, dismissalPolicy: .immediate)
             }
         }

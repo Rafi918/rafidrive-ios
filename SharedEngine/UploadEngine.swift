@@ -1494,8 +1494,19 @@ final class UploadEngine: NSObject, ObservableObject {
         liveActivity = nil
         guard !activities.isEmpty else { return }
         let content = ActivityContent(state: activityState(), staleDate: Date())
-        for activity in activities {
-            Task {
+        Task { @MainActor in
+            // A new upload can start while end() is in flight. Ending
+            // then would dismiss the banner of a live transfer.
+            guard !self.hasActiveWork else {
+                self.reconcileLiveActivity()
+                return
+            }
+            for activity in activities {
+                await activity.end(content, dismissalPolicy: .immediate)
+            }
+            // Anything that appeared after the snapshot above.
+            for activity in Activity<UploadActivityAttributes>.activities
+            where !self.hasActiveWork {
                 await activity.end(content, dismissalPolicy: .immediate)
             }
         }
